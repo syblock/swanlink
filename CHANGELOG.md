@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.1.2 — 2026-11-14
+
+- `add` and `setup` now delete the `NAME.p12`, `NAME.sswan` and `NAME.mobileconfig` files that hwdsl2's `ikev2.sh` exports to the home directory. They hold a copy of the client's private key and swanlink doesn't use them. Files that existed before the command ran are left alone. To get them back for a phone or laptop, run `sudo ikev2.sh --exportclient NAME`.
+
 ## 1.1.1 — 2026-10-24
 
 - Fix `relay --iptables` failing with "relay-iptables.sh: No such file or directory" on a host where `/etc/swanlink` didn't exist yet.

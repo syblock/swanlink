@@ -13,7 +13,7 @@
 
 set -Eeuo pipefail
 
-VERSION="1.1.1"
+VERSION="1.1.2"
 REPO="${SWANLINK_REPO:-syblock/swanlink}"
 BRANCH="${SWANLINK_BRANCH:-main}"
 RAW_URL="https://raw.githubusercontent.com/${REPO}/${BRANCH}"
@@ -109,6 +109,34 @@ valid_name() {
 }
 
 client_exists() { certutil -L -d "$DB" -n "$1" >/dev/null 2>&1; }
+
+# hwdsl2's ikev2.sh exports NAME.p12, NAME.sswan and NAME.mobileconfig to the
+# sudo user's home (or root's) every time it creates a client. swanlink builds
+# the client command from the NSS database, so those copies of the private key
+# are not needed. Delete the ones newer than the marker file $1, so a file the
+# user made themselves before this run is never touched.
+# Usage: remove_exported_profiles MARKER NAME...
+remove_exported_profiles() {
+  local marker=$1; shift
+  local dirs=("$HOME") dir name ext f sudo_home removed=0
+  if [ -n "${SUDO_USER:-}" ]; then
+    sudo_home=$(getent passwd "$SUDO_USER" 2>/dev/null | cut -d: -f6) || sudo_home=""
+    [ -n "$sudo_home" ] && [ "$sudo_home" != "/" ] && dirs+=("$sudo_home")
+  fi
+  dirs+=(/root)
+  for dir in "${dirs[@]}"; do
+    for name in "$@"; do
+      for ext in p12 sswan mobileconfig; do
+        f="$dir/$name.$ext"
+        if [ -f "$f" ] && [ "$f" -nt "$marker" ]; then
+          rm -f "$f" && removed=$((removed + 1))
+        fi
+      done
+    done
+  done
+  [ $removed -gt 0 ] && hint "Removed $removed profile file(s) exported by ikev2.sh (swanlink doesn't need them)."
+  return 0
+}
 
 is_revoked() { [ -f "$REVOKED_FILE" ] && grep -qxF "$1" "$REVOKED_FILE"; }
 
@@ -313,8 +341,11 @@ cmd_setup() {
   info "Downloading VPN installer from $VPNSETUP_URL (hwdsl2/setup-ipsec-vpn)"
   fetch "$VPNSETUP_URL" "$TMP/vpn.sh"
   info "Running VPN installer (takes a few minutes)"
+  touch "$TMP/marker"
   bash "$TMP/vpn.sh" </dev/null
   is_server || die "Installer finished but $IKEV2_CONF is missing. Check the output above."
+  # The installer creates a default client "vpnclient" and exports its files.
+  remove_exported_profiles "$TMP/marker" vpnclient
 
   install -d -m 700 "$STATE_DIR"
   echo
@@ -394,7 +425,10 @@ cmd_add() {
     warn "Client '$name' already exists; reusing its certificate."
   else
     info "Creating client certificate '$name'"
+    mk_tmp
+    touch "$TMP/marker"
     "$(ikev2_bin)" --addclient "$name" >/dev/null
+    remove_exported_profiles "$TMP/marker" "$name"
     client_exists "$name" || die "Failed to create client '$name'"
     ok "Client '$name' created."
   fi

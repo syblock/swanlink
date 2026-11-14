@@ -179,6 +179,7 @@ The command is a gzip+base64 encoded shell script that contains the client certi
 ## Security notes
 
 - **The client command contains a private key.** Treat it like a password. Don't paste it into chats or tickets, and don't commit it.
+- hwdsl2's `ikev2.sh` exports `NAME.p12`, `NAME.sswan` and `NAME.mobileconfig` to the home directory whenever it creates a client, including the default `vpnclient` made during `setup`. swanlink deletes these right after `add` and `setup`, because they hold the private key and the client command doesn't need them. If you want them for a phone or a laptop, run `sudo ikev2.sh --exportclient NAME`. Installs older than 1.1.2 left them behind, so check `/root` and your home directory.
 - Give each client machine its own name. If two machines use the same certificate, they keep disconnecting each other.
 - Use `revoke` to cut off a client. `delete` only removes the certificate from the server, and a copy that was already handed out keeps working until it expires. A revoked name can't be used again.
 - Before you pipe any script from the internet into `sudo bash`, read it. Both `install.sh` and `swanlink` are short, plain bash.
