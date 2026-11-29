@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.4.1 — 2026-11-29
+
+- Fix `down`, `remove` and `via` hanging for minutes when the server can't be reached. `ipsec down` waits for the server to confirm the delete; swanlink now stops waiting after 10 seconds.
+
 ## 1.4.0 — 2026-11-29
 
 - New server command `bridge-server [PORT]`: the VPN server accepts SSH-bridged clients on a TCP port (default 14501) and hands their IKEv2 to Libreswan. The bridge machine then needs no helper, only an ssh port forward: `swanlink bridge ... --tcp-port 14501`, or `RemoteForward 127.0.0.1:14501 <server>:14501` in `~/.ssh/config`. Each connection gets its own UDP socket, so it serves any number of clients. `status` on the server shows it.

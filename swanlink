@@ -13,7 +13,7 @@
 
 set -Eeuo pipefail
 
-VERSION="1.4.0"
+VERSION="1.4.1"
 REPO="${SWANLINK_REPO:-syblock/swanlink}"
 BRANCH="${SWANLINK_BRANCH:-main}"
 RAW_URL="https://raw.githubusercontent.com/${REPO}/${BRANCH}"
@@ -864,6 +864,11 @@ require_client() {
 
 tunnel_up() { "$STRONGSWAN_IPSEC" status "$1" 2>/dev/null | grep -q 'INSTALLED'; }
 
+# `ipsec down` waits until the server confirms the delete. If the server can't
+# be reached, that takes minutes of retransmits, so stop waiting after 10s.
+# charon keeps retrying in the background and drops the tunnel when it gives up.
+tunnel_down() { timeout 10 "$STRONGSWAN_IPSEC" down "$1" >/dev/null 2>&1 || true; }
+
 public_ip() { curl -4 -s --max-time 8 https://api.ipify.org 2>/dev/null || echo "unknown"; }
 
 # State of the SSH bridge on a --via-ssh client
@@ -919,8 +924,12 @@ cmd_up() {
 cmd_down() {
   need_root down
   require_client
-  "$STRONGSWAN_IPSEC" down "$CLIENT_CONN" >/dev/null 2>&1 || true
-  ok "Tunnel down. Traffic now goes out directly."
+  tunnel_down "$CLIENT_CONN"
+  if tunnel_up "$CLIENT_CONN"; then
+    warn "The server didn't answer. strongSwan drops the tunnel when it gives up (up to ~3 minutes)."
+  else
+    ok "Tunnel down. Traffic now goes out directly."
+  fi
   if systemctl is-enabled strongswan-starter >/dev/null 2>&1; then
     hint "It will reconnect on reboot. Use 'swanlink disable' to stop that."
   fi
@@ -955,7 +964,7 @@ cmd_remove() {
   require_client
   [ $yes = 1 ] || confirm "Remove the VPN tunnel '$CLIENT_CONN' from this machine?" || die "Aborted."
 
-  "$STRONGSWAN_IPSEC" down "$CLIENT_CONN" >/dev/null 2>&1 || true
+  tunnel_down "$CLIENT_CONN"
   systemctl disable --now strongswan-starter >/dev/null 2>&1 || true
   ip rule del lookup main suppress_prefixlength 0 priority 200 2>/dev/null || true
   ssh_helper_remove
@@ -1047,7 +1056,7 @@ cmd_via() {
 
   info "Switching '$CLIENT_CONN' to connect $desc"
   # Bring the tunnel down first, so the current hook cleans up its routes
-  "$STRONGSWAN_IPSEC" down "$CLIENT_CONN" >/dev/null 2>&1 || true
+  tunnel_down "$CLIENT_CONN"
   ip route flush table 220 2>/dev/null || true
   client_set_peer "$right" "$extra"
   if [ "$mode" = ssh ]; then
