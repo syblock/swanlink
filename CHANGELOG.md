@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.4.0 — 2026-11-29
+
+- New server command `bridge-server [PORT]`: the VPN server accepts SSH-bridged clients on a TCP port (default 14501) and hands their IKEv2 to Libreswan. The bridge machine then needs no helper, only an ssh port forward: `swanlink bridge ... --tcp-port 14501`, or `RemoteForward 127.0.0.1:14501 <server>:14501` in `~/.ssh/config`. Each connection gets its own UDP socket, so it serves any number of clients. `status` on the server shows it.
+
 ## 1.3.0 — 2026-11-29
 
 - New client command `via`: `swanlink via direct`, `via ssh` or `via <relay>` switches how an existing client reaches the server, without a new command from the server. It rewrites `right=` and the SSH bridge lines in `/etc/ipsec.conf`, adds or removes the bridge lines in the up/down hook, installs or removes the `swanlink-sshudp` helper, and restarts strongSwan. `swanlink via` alone shows the current status. Also in the client menu.

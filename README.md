@@ -69,6 +69,7 @@ Run `sudo swanlink` with no arguments for an interactive menu.
 | `swanlink list` | List clients |
 | `swanlink revoke <name> [-y]` | Revoke a client; it can no longer connect |
 | `swanlink delete <name> [-y]` | Delete a client certificate (does **not** revoke it) |
+| `swanlink bridge-server [PORT]` / `status` / `remove` | Accept SSH-bridged clients on TCP `PORT` (default 14501), so the bridge machine only needs an ssh port forward. See [Connecting through an SSH bridge](#connecting-through-an-ssh-bridge) |
 
 Options for `add` and `show`:
 
@@ -114,7 +115,7 @@ sudo ipsec up swanlink
 
 | Command | What it does |
 |---|---|
-| `swanlink bridge <user@client> <vpn-server> [--port N] [-- SSH_OPTIONS]` | Carry a `--via-ssh` client's IKEv2 traffic over SSH. No root needed |
+| `swanlink bridge <user@client> <vpn-server> [--port N \| --tcp-port N] [-- SSH_OPTIONS]` | Carry a `--via-ssh` client's IKEv2 traffic over SSH. No root needed. `--tcp-port` only forwards to a `bridge-server` |
 
 ### Both sides
 
@@ -181,6 +182,26 @@ swanlink bridge admin@office-box 203.0.113.10
 It opens `ssh -N -R 127.0.0.1:14501:127.0.0.1:14501 admin@office-box` and relays the packets to the server's UDP port 4500. If SSH drops, it reconnects every 5 seconds. Pass extra ssh options after `--`, for example `-- -p 2222 -i ~/.ssh/key`. To bridge several clients from one PC at once, give each one its own `--port`.
 
 **3. Paste the client command on the client.** Besides the usual setup, it installs a small Python helper as the `swanlink-sshudp` service and points strongSwan at it (`right=127.0.0.1`, `rightikeport=14500`, `leftikeport=4500`, `forceencaps=yes`). Because `127.0.0.1` is a local address, it also sets `allow_swap = no` in `/etc/strongswan.d/swanlink-sshbridge.conf`, so strongSwan doesn't swap the two ends of the connection. `swanlink status` on the client shows whether the bridge is connected.
+
+**Without a helper on your PC.** Run the UDP end on the VPN server instead, and your PC only forwards TCP:
+
+```text
+client helper ──TCP──▶ ssh -R ══ SSH ══▶ your PC ──TCP 14501──▶ VPN server: bridge-server ──UDP──▶ Libreswan
+```
+
+```bash
+sudo swanlink bridge-server            # on the VPN server; open TCP 14501 in its firewall
+```
+
+Then on your PC, either run `swanlink bridge admin@office-box 203.0.113.10 --tcp-port 14501`, or skip swanlink there and add one line to the client's entry in `~/.ssh/config`. Every `ssh office-box` then carries the tunnel:
+
+```text
+Host office-box
+    RemoteForward 127.0.0.1:14501 203.0.113.10:14501
+    ServerAliveInterval 15
+```
+
+`bridge-server` gives each connection its own UDP socket, so it serves any number of clients. Anyone can connect to the TCP port, but they still need a client certificate, as with UDP 4500.
 
 Things to know:
 
