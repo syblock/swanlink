@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.3.0 — 2026-11-29
+
+- New client command `via`: `swanlink via direct`, `via ssh` or `via <relay>` switches how an existing client reaches the server, without a new command from the server. It rewrites `right=` and the SSH bridge lines in `/etc/ipsec.conf`, adds or removes the bridge lines in the up/down hook, installs or removes the `swanlink-sshudp` helper, and restarts strongSwan. `swanlink via` alone shows the current status. Also in the client menu.
+
 ## 1.2.3 — 2026-11-29
 
 - Fix `--via-ssh` clients stalling at `IKE_AUTH`. strongSwan started on port 500, then after NAT detection moved the remote port from the helper's 14500 to 4500, its own socket. The client now uses `leftikeport=4500` from the start, so the remote port stays at 14500.

@@ -13,7 +13,7 @@
 
 set -Eeuo pipefail
 
-VERSION="1.2.3"
+VERSION="1.3.0"
 REPO="${SWANLINK_REPO:-syblock/swanlink}"
 BRANCH="${SWANLINK_BRANCH:-main}"
 RAW_URL="https://raw.githubusercontent.com/${REPO}/${BRANCH}"
@@ -42,6 +42,7 @@ SSH_UNIT="/etc/systemd/system/swanlink-sshudp.service"
 # The peer is 127.0.0.1, a local address, so strongSwan would swap left and
 # right and wait for the server to call in. This turns that off.
 SSH_NOSWAP="/etc/strongswan.d/swanlink-sshbridge.conf"
+SSH_NOSWAP_CONF='charon { plugins { stroke { allow_swap = no } } }'
 
 # ---------------------------------------------------------------------------
 # Output helpers (all human messages go to stderr, so stdout stays clean)
@@ -310,6 +311,40 @@ if __name__ == "__main__":
 PY
 }
 
+# SSH bridge pieces, shared by the --via-ssh payload and `swanlink via ssh`.
+# ipsec.conf lines that go right after rightid=. leftikeport=4500: if
+# strongSwan started on port 500, it would move the remote port to 4500 too
+# after NAT detection, away from the helper.
+ssh_conn_lines() {
+  printf '    rightikeport=%s\n    leftikeport=4500\n    forceencaps=yes' "$SSH_UDP_PORT"
+}
+
+# Up/down hook lines. The peer is 127.0.0.1, so strongSwan's route would
+# point at lo; send tunnel traffic out of the real default gateway instead.
+ssh_updown_up() {
+  cat << 'X'
+    GW=$(ip -4 route show table main default | head -n1 | grep -oE '(via [0-9.]+ )?dev [^ ]+')
+    [ -n "$GW" ] && ip route replace default $GW src $PLUTO_MY_SOURCEIP table 220
+X
+}
+ssh_updown_down() { printf '    ip route del default table 220 2>/dev/null'; }
+
+ssh_unit() {
+  cat << EOF
+[Unit]
+Description=swanlink SSH bridge helper (IKEv2 over TCP)
+After=network.target
+
+[Service]
+ExecStart=/usr/bin/python3 $SSH_HELPER client $SSH_UDP_PORT $SSH_TCP_PORT
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target
+EOF
+}
+
 # build_payload <connect_to> <srv_id> <ca_cert> <client_cert> <client_key> [via_ssh]
 # connect_to is where the client sends packets (the server, or a relay);
 # srv_id is the identity in the server certificate and never changes.
@@ -326,18 +361,9 @@ build_payload() {
   if [ "$VIA_SSH" = 1 ]; then
     RIGHT=127.0.0.1
     helper_b64=$(udptcp_py | gzip -9 | base64 -w0)
-    # leftikeport=4500: if strongSwan started on port 500, it would move the
-    # remote port to 4500 too after NAT detection, away from the helper.
-    SSH_CONN=$(printf '\n    rightikeport=%s\n    leftikeport=4500\n    forceencaps=yes' "$SSH_UDP_PORT")
-    # The peer is 127.0.0.1, so strongSwan's route would point at lo.
-    # Send tunnel traffic out of the real default gateway instead.
-    SSH_UP=$(cat << 'X'
-
-    GW=$(ip -4 route show table main default | head -n1 | grep -oE '(via [0-9.]+ )?dev [^ ]+')
-    [ -n "$GW" ] && ip route replace default $GW src $PLUTO_MY_SOURCEIP table 220
-X
-)
-    SSH_DOWN=$'\n    ip route del default table 220 2>/dev/null'
+    SSH_CONN=$'\n'"$(ssh_conn_lines)"
+    SSH_UP=$'\n'"$(ssh_updown_up)"
+    SSH_DOWN=$'\n'"$(ssh_updown_down)"
     SSH_INSTALL=$(cat << X
 
 # SSH bridge helper: strongSwan (UDP 127.0.0.1:$SSH_UDP_PORT) <-> ssh -R end (TCP 127.0.0.1:$SSH_TCP_PORT)
@@ -346,22 +372,12 @@ install -d -m 755 $STATE_DIR
 echo $helper_b64 | base64 -d | gunzip > $SSH_HELPER
 chmod 755 $SSH_HELPER
 cat > $SSH_UNIT << 'U'
-[Unit]
-Description=swanlink SSH bridge helper (IKEv2 over TCP)
-After=network.target
-
-[Service]
-ExecStart=/usr/bin/python3 $SSH_HELPER client $SSH_UDP_PORT $SSH_TCP_PORT
-Restart=always
-RestartSec=2
-
-[Install]
-WantedBy=multi-user.target
+$(ssh_unit)
 U
 systemctl daemon-reload
 systemctl enable swanlink-sshudp >/dev/null 2>&1 || true
 systemctl restart swanlink-sshudp
-echo 'charon { plugins { stroke { allow_swap = no } } }' > $SSH_NOSWAP
+echo '$SSH_NOSWAP_CONF' > $SSH_NOSWAP
 X
 )
     SSH_WAIT=$(printf '\n%s' "for i in \$(seq 1 15); do $STRONGSWAN_IPSEC status $CONN 2>/dev/null | grep -q INSTALLED && break; sleep 2; done")
@@ -855,11 +871,7 @@ cmd_remove() {
   "$STRONGSWAN_IPSEC" down "$CLIENT_CONN" >/dev/null 2>&1 || true
   systemctl disable --now strongswan-starter >/dev/null 2>&1 || true
   ip rule del lookup main suppress_prefixlength 0 priority 200 2>/dev/null || true
-  if [ -f "$SSH_UNIT" ]; then
-    systemctl disable --now swanlink-sshudp >/dev/null 2>&1 || true
-    rm -f "$SSH_UNIT" "$SSH_HELPER" "$SSH_NOSWAP"
-    systemctl daemon-reload
-  fi
+  ssh_helper_remove
 
   local c
   for c in "$CONN" "${LEGACY_CONNS[@]}"; do
@@ -871,6 +883,109 @@ cmd_remove() {
   ok "Tunnel removed. Traffic now goes out directly."
   hint "Previous configs were backed up as /etc/ipsec.conf.bak.* and /etc/ipsec.secrets.bak.*"
   hint "strongSwan packages are still installed: apt-get remove strongswan strongswan-starter"
+}
+
+ssh_helper_install() {
+  command -v python3 >/dev/null 2>&1 \
+    || DEBIAN_FRONTEND=noninteractive apt-get install -y -qq python3 >/dev/null
+  install -d -m 755 "$STATE_DIR"
+  udptcp_py > "$SSH_HELPER"
+  chmod 755 "$SSH_HELPER"
+  ssh_unit > "$SSH_UNIT"
+  echo "$SSH_NOSWAP_CONF" > "$SSH_NOSWAP"
+  systemctl daemon-reload
+  systemctl enable swanlink-sshudp >/dev/null 2>&1 || true
+  systemctl restart swanlink-sshudp
+}
+
+ssh_helper_remove() {
+  if [ -f "$SSH_UNIT" ]; then
+    systemctl disable --now swanlink-sshudp >/dev/null 2>&1 || true
+    rm -f "$SSH_UNIT"
+    systemctl daemon-reload
+  fi
+  rm -f "$SSH_HELPER" "$SSH_NOSWAP"
+}
+
+# Rewrite the conn's peer in /etc/ipsec.conf: right=$1, and the SSH bridge
+# lines ($2, may be empty) after rightid=.
+client_set_peer() {
+  local right=$1 extra=$2 tmp
+  tmp=$(mktemp)
+  awk -v right="$right" -v extra="$extra" '
+    /^[ \t]*(rightikeport|leftikeport|forceencaps)=/ { next }
+    /^[ \t]*right=/ { sub(/right=.*/, "right=" right) }
+    { print }
+    /^[ \t]*rightid=/ && extra != "" { print extra }
+  ' /etc/ipsec.conf > "$tmp"
+  cat "$tmp" > /etc/ipsec.conf
+  rm -f "$tmp"
+}
+
+# Add (on=1) or remove (on=0) the SSH bridge lines in the up/down hook $1.
+updown_set_ssh() {
+  local f=$1 on=$2 tmp
+  tmp=$(mktemp)
+  awk -v on="$on" -v up="$(ssh_updown_up)" -v down="$(ssh_updown_down)" '
+    /table 220/ || /GW=\$\(ip -4 route show table main default/ { next }
+    { print }
+    on == 1 && /^[ \t]*up-client\)/ { print up }
+    on == 1 && /^[ \t]*down-client\)/ { print down }
+  ' "$f" > "$tmp"
+  cat "$tmp" > "$f"
+  rm -f "$tmp"
+}
+
+cmd_via() {
+  local mode=${1:-} server right extra="" desc updown
+  case $mode in -h|--help) usage_via; return 0 ;; esac
+  [ $# -le 1 ] || die "Usage: swanlink via [direct|ssh|ADDRESS]"
+  need_root via
+  require_client
+  if [ -z "$mode" ]; then
+    client_status
+    return 0
+  fi
+  server=$(grep -m1 -oP '^\s*rightid=\K\S+' /etc/ipsec.conf) \
+    || die "No rightid= in /etc/ipsec.conf; re-run the command from 'swanlink add' instead."
+  case $mode in
+    direct) right=$server; desc="directly to $server" ;;
+    ssh)    right=127.0.0.1; extra=$(ssh_conn_lines); desc="through an SSH bridge to $server" ;;
+    -*)     die "Unknown option for via: $mode" ;;
+    *)      right=$mode; desc="through $mode (relay) to $server" ;;
+  esac
+  [[ $right =~ ^[A-Za-z0-9.:-]+$ ]] || die "Invalid address: $right"
+  updown="/etc/ipsec.d/$CLIENT_CONN-updown.sh"
+  [ -f "$updown" ] || die "Up/down hook $updown is missing; re-run the command from 'swanlink add'."
+
+  info "Switching '$CLIENT_CONN' to connect $desc"
+  # Bring the tunnel down first, so the current hook cleans up its routes
+  "$STRONGSWAN_IPSEC" down "$CLIENT_CONN" >/dev/null 2>&1 || true
+  ip route flush table 220 2>/dev/null || true
+  client_set_peer "$right" "$extra"
+  if [ "$mode" = ssh ]; then
+    updown_set_ssh "$updown" 1
+    ssh_helper_install
+  else
+    updown_set_ssh "$updown" 0
+    ssh_helper_remove
+  fi
+  "$STRONGSWAN_IPSEC" restart >&2
+  for _ in $(seq 1 15); do
+    tunnel_up "$CLIENT_CONN" && break
+    sleep 2
+  done
+  if tunnel_up "$CLIENT_CONN"; then
+    ok "Tunnel up, $desc."
+    hint "Public IP: $(public_ip)"
+  else
+    warn "Config switched, but the tunnel isn't up yet."
+    if [ "$mode" = ssh ]; then
+      hint "Start the bridge on a machine that reaches $server and can SSH here:"
+      hint "  swanlink bridge <user>@<this-host> $server"
+    fi
+    hint "Logs: sudo journalctl -t charon -n 30"
+  fi
 }
 
 # ---------------------------------------------------------------------------
@@ -1220,6 +1335,12 @@ ask_relay_target() {
   printf '%s' "$t"
 }
 
+ask_via() {
+  local v
+  read -rp "Connect via (direct, ssh, or a relay address): " v
+  printf '%s' "$v"
+}
+
 run() { ( "$@" ) || true; echo; read -rp "Press Enter to continue..." _; }
 
 cmd_menu() {
@@ -1245,6 +1366,7 @@ M
    2) Tunnel down
    3) Status
    4) Remove tunnel
+   6) Change how it connects (direct / ssh / relay)
 M
       if is_relay; then
         cat >&2 << 'M'
@@ -1290,6 +1412,7 @@ M
         3) run cmd_status ;;
         4) run cmd_remove ;;
         5) if is_relay; then run cmd_relay remove; else run cmd_relay "$(ask_relay_target)"; fi ;;
+        6) run cmd_via "$(ask_via)" ;;
         u) run cmd_update ;;
         q|Q|'') return 0 ;;
       esac
@@ -1335,6 +1458,9 @@ Client commands (run on a machine connected with a swanlink command):
   down                 Bring the tunnel down (traffic goes out directly)
   enable | disable     Turn autostart on boot on / off
   remove [-y]          Remove the tunnel config from this machine
+  via [direct|ssh|ADDR]
+                       Show or change how the tunnel reaches the server:
+                       directly, through an SSH bridge, or through a relay
 
 Bridge (run on any machine that reaches the VPN server and can SSH to a client):
   bridge <user@client> <vpn-server> [--port N] [-- SSH_OPTIONS]
@@ -1406,6 +1532,21 @@ local tunnel is down.
 EOF
 }
 
+usage_via() {
+  cat << 'EOF'
+Usage: swanlink via [direct|ssh|ADDRESS]
+
+Changes how this client reaches the VPN server, keeping its certificate.
+No new command from the server needed. Without an argument, shows status.
+
+  direct     Connect straight to the server (its certificate identity)
+  ssh        Connect through an SSH bridge: run 'swanlink bridge' on a
+             machine that reaches the server and can SSH here
+  ADDRESS    Connect through a relay at ADDRESS (see 'swanlink relay'),
+             or to the server under a different address
+EOF
+}
+
 usage_bridge() {
   cat << EOF
 Usage: swanlink bridge <user@client> <vpn-server> [--port N] [-- SSH_OPTIONS]
@@ -1450,6 +1591,7 @@ main() {
     enable)               cmd_enable ;;
     disable)              cmd_disable ;;
     remove)               cmd_remove "$@" ;;
+    via)                  cmd_via "$@" ;;
     relay)                cmd_relay "$@" ;;
     bridge)               cmd_bridge "$@" ;;
     status)               cmd_status ;;

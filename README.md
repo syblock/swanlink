@@ -90,6 +90,7 @@ Options for `add` and `show`:
 | `swanlink down` | Bring the tunnel down. Traffic goes out directly |
 | `swanlink enable` / `disable` | Turn reconnect on boot on or off (on by default) |
 | `swanlink remove [-y]` | Remove the tunnel and its keys from this machine |
+| `swanlink via [direct\|ssh\|ADDR]` | Show or change how the tunnel reaches the server: directly, through an SSH bridge, or through a relay at `ADDR`. Keeps the certificate, so you don't need a new command from the server |
 
 The client commands also work on machines set up by the older version of this script, where the connection is named `cgvpn`.
 
@@ -187,7 +188,7 @@ Things to know:
 - IPsec now runs over TCP, so expect it to be slower than a direct connection, especially on lossy links.
 - The client's sshd must allow TCP forwarding (`AllowTcpForwarding yes`, the default).
 - If the PC's network drops without closing the SSH session, the client's sshd keeps port 14501 until it notices, and new bridge connections fail with "remote port forwarding failed". The bridge retries on its own. To shorten the wait, set `ClientAliveInterval 15` and `ClientAliveCountMax 3` in the client's `/etc/ssh/sshd_config`.
-- To go back to a direct connection, run `sudo swanlink show office-box` on the server and paste the new command on the client. `swanlink remove` also removes the helper.
+- To switch an existing client, run `sudo swanlink via ssh` on it. To go back, run `sudo swanlink via direct`, or `sudo swanlink via 198.51.100.7` for a relay. `via` keeps the certificate, so you don't need a new command from the server. `swanlink remove` also removes the helper.
 
 ## Copying to the clipboard
 
