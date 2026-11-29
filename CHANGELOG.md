@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.2.3 — 2026-11-29
+
+- Fix `--via-ssh` clients stalling at `IKE_AUTH`. strongSwan started on port 500, then after NAT detection moved the remote port from the helper's 14500 to 4500, its own socket. The client now uses `leftikeport=4500` from the start, so the remote port stays at 14500.
+
 ## 1.2.2 — 2026-11-29
 
 - Fix `--via-ssh` clients never connecting. strongSwan saw that the peer (`127.0.0.1`) is a local address and swapped the ends of the connection ("unable to resolve %any"). The client command now sets `charon.plugins.stroke.allow_swap = no` in `/etc/strongswan.d/swanlink-sshbridge.conf`.

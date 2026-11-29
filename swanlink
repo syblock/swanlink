@@ -13,7 +13,7 @@
 
 set -Eeuo pipefail
 
-VERSION="1.2.2"
+VERSION="1.2.3"
 REPO="${SWANLINK_REPO:-syblock/swanlink}"
 BRANCH="${SWANLINK_BRANCH:-main}"
 RAW_URL="https://raw.githubusercontent.com/${REPO}/${BRANCH}"
@@ -326,7 +326,9 @@ build_payload() {
   if [ "$VIA_SSH" = 1 ]; then
     RIGHT=127.0.0.1
     helper_b64=$(udptcp_py | gzip -9 | base64 -w0)
-    SSH_CONN=$(printf '\n    rightikeport=%s\n    forceencaps=yes' "$SSH_UDP_PORT")
+    # leftikeport=4500: if strongSwan started on port 500, it would move the
+    # remote port to 4500 too after NAT detection, away from the helper.
+    SSH_CONN=$(printf '\n    rightikeport=%s\n    leftikeport=4500\n    forceencaps=yes' "$SSH_UDP_PORT")
     # The peer is 127.0.0.1, so strongSwan's route would point at lo.
     # Send tunnel traffic out of the real default gateway instead.
     SSH_UP=$(cat << 'X'

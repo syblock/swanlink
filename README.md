@@ -179,7 +179,7 @@ swanlink bridge admin@office-box 203.0.113.10
 
 It opens `ssh -N -R 127.0.0.1:14501:127.0.0.1:14501 admin@office-box` and relays the packets to the server's UDP port 4500. If SSH drops, it reconnects every 5 seconds. Pass extra ssh options after `--`, for example `-- -p 2222 -i ~/.ssh/key`. To bridge several clients from one PC at once, give each one its own `--port`.
 
-**3. Paste the client command on the client.** Besides the usual setup, it installs a small Python helper as the `swanlink-sshudp` service and points strongSwan at it (`right=127.0.0.1`, `rightikeport=14500`, `forceencaps=yes`). Because `127.0.0.1` is a local address, it also sets `allow_swap = no` in `/etc/strongswan.d/swanlink-sshbridge.conf`, so strongSwan doesn't swap the two ends of the connection. `swanlink status` on the client shows whether the bridge is connected.
+**3. Paste the client command on the client.** Besides the usual setup, it installs a small Python helper as the `swanlink-sshudp` service and points strongSwan at it (`right=127.0.0.1`, `rightikeport=14500`, `leftikeport=4500`, `forceencaps=yes`). Because `127.0.0.1` is a local address, it also sets `allow_swap = no` in `/etc/strongswan.d/swanlink-sshbridge.conf`, so strongSwan doesn't swap the two ends of the connection. `swanlink status` on the client shows whether the bridge is connected.
 
 Things to know:
 
