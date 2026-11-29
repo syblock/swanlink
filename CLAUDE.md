@@ -9,6 +9,7 @@ swanlink is a single bash script that does three jobs, depending on the host:
 - **VPN server:** `swanlink setup` runs hwdsl2/setup-ipsec-vpn (`https://get.vpnsetup.net`), which installs Libreswan with IKEv2 and certificate auth. `add`, `show`, `list`, `revoke` and `delete` manage client certificates through hwdsl2's `ikev2.sh` and the NSS database at `sql:/etc/ipsec.d`.
 - **Client:** `swanlink add <name>` prints a one-line command, `echo <gzip+base64> | base64 -d | gunzip | sudo bash`. Pasted on a Debian or Ubuntu box, it installs strongSwan and routes all traffic, Docker included, through the VPN. `up`, `down`, `enable`, `disable` and `remove` manage that tunnel afterwards.
 - **Relay:** `swanlink relay <vpn-server>` forwards UDP 500 and 4500 to the server, through nginx `stream` (default) or iptables DNAT (`--iptables`). Clients created with `add --via RELAY` get `right=RELAY` and `rightid=<server id>`.
+- **SSH bridge:** clients created with `add --via-ssh` get `right=127.0.0.1`, `rightikeport=14500` and a Python helper (`udptcp_py`, installed as `/etc/swanlink/udptcp.py` and the `swanlink-sshudp` unit) that carries the datagrams over TCP 127.0.0.1:14501. `swanlink bridge <user@client> <server>` on another machine runs `ssh -R` plus the same helper in `bridge` mode and sends to the server's UDP 4500. Needs no root.
 
 `swanlink status` and the menu detect the role from the filesystem:
 
@@ -35,6 +36,7 @@ swanlink is a single bash script that does three jobs, depending on the host:
   - `\$VAR` reaches the **client** literally and expands there.
 
   Mixing these up silently breaks clients. After any change, decode a generated command and run `bash -n` on it (see Testing).
+  - The `--via-ssh` parts (`SSH_*` variables) are appended to the end of existing lines, so the default payload stays byte-identical. Their values are not re-expanded, so `$` in them reaches the client literally. Check with `cmp` that `build_payload a b c d e` didn't change.
 - **stdout carries only the client command.** Every human-readable message goes to stderr through `info`, `ok`, `warn`, `die` and `hint`, so that `--raw` and `> file` stay clean. Keep it that way.
 - **The connection name is `swanlink`** (`CONN`). Clients set up by the original script use `cgvpn`. `LEGACY_CONNS` keeps `up`, `down`, `status` and `remove` working for them, so don't drop it.
 - **`install.sh` keeps all its logic inside `main()`,** so bash parses the whole file before running any of it. This matters under `curl | bash`: without it, a child process could read the rest of the script from stdin.

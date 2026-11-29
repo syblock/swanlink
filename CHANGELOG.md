@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.2.0 — 2026-11-29
+
+- New `add --via-ssh` and `bridge` for networks that block IKEv2 but allow SSH. The client's strongSwan talks to a local helper (`swanlink-sshudp`), which carries IKEv2 over an SSH reverse forward. `swanlink bridge <user@client> <vpn-server>`, run on a machine that can reach the server, sends it on to the server's UDP 4500. Docker traffic still goes through the tunnel. The default client command is unchanged.
+- `status` on a `--via-ssh` client shows whether the bridge is connected.
+- `remove` also removes the SSH bridge helper.
+- Fix `status` printing an extra "unknown" line under "Autostart: disabled".
+
 ## 1.1.2 — 2026-11-14
 
 - `add` and `setup` now delete the `NAME.p12`, `NAME.sswan` and `NAME.mobileconfig` files that hwdsl2's `ikev2.sh` exports to the home directory. They hold a copy of the client's private key and swanlink doesn't use them. Files that existed before the command ran are left alone. To get them back for a phone or laptop, run `sudo ikev2.sh --exportclient NAME`.

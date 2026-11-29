@@ -76,6 +76,7 @@ Options for `add` and `show`:
 |---|---|
 | `--server ADDR` | The server's identity and address. Default: the server's IKEv2 ID (its DNS name or public IP) |
 | `--via RELAY` | Connect through a relay at `RELAY` instead of straight to the server. See [Connecting through a relay](#connecting-through-a-relay) |
+| `--via-ssh` | Connect through an SSH bridge, for networks that block IKEv2 but allow SSH. See [Connecting through an SSH bridge](#connecting-through-an-ssh-bridge) |
 | `-o, --out FILE` | Also save the command to `FILE` (mode 600) |
 | `--raw` | Print only the command: no colors, no clipboard. Useful in scripts |
 | `--no-copy` | Do not copy to the clipboard |
@@ -107,6 +108,12 @@ sudo ipsec up swanlink
 | `swanlink relay <vpn-server> [--iptables]` | Forward UDP 500 and 4500 to the VPN server. Uses nginx by default, or iptables if this host is also a client |
 | `swanlink relay status` | Show the relay's mode, target and listening ports |
 | `swanlink relay remove` | Remove the relay |
+
+### On a bridge machine
+
+| Command | What it does |
+|---|---|
+| `swanlink bridge <user@client> <vpn-server> [--port N] [-- SSH_OPTIONS]` | Carry a `--via-ssh` client's IKEv2 traffic over SSH. No root needed |
 
 ### Both sides
 
@@ -145,7 +152,42 @@ sudo swanlink add office-box --via 198.51.100.7
 
 The client connects to `198.51.100.7` (`right=`) but still checks the VPN server's certificate identity (`rightid=203.0.113.10`).
 
-The relay only changes the IP that clients connect to. IKEv2 traffic still looks like IKEv2, so a relay won't help on a network that blocks the protocol itself.
+The relay only changes the IP that clients connect to. IKEv2 traffic still looks like IKEv2, so a relay won't help on a network that blocks the protocol itself. For that case, see the next section.
+
+## Connecting through an SSH bridge
+
+Use this when the client's network blocks IKEv2 (UDP 500 and 4500) but you can still SSH into the client. Another machine, such as your PC, carries the client's IKEv2 packets over that SSH connection.
+
+```text
+client strongSwan ──UDP──▶ helper ──TCP──▶ ssh -R ══ SSH ══▶ your PC ──UDP 4500──▶ VPN server ──▶ internet
+          127.0.0.1:14500        127.0.0.1:14501             swanlink bridge
+```
+
+The client still runs IPsec, so the whole host and its Docker containers go through the VPN, as with a direct connection. Your SSH session into the client keeps working, because replies to it leave from the host's real IP, which the tunnel doesn't capture.
+
+**1. On the VPN server**, create the client with `--via-ssh` (or re-issue an existing one with `show`):
+
+```bash
+sudo swanlink add office-box --via-ssh
+```
+
+**2. On your PC** (any Linux or macOS machine with `ssh` and `python3` that can reach the VPN server over UDP), start the bridge and leave it running:
+
+```bash
+swanlink bridge admin@office-box 203.0.113.10
+```
+
+It opens `ssh -N -R 127.0.0.1:14501:127.0.0.1:14501 admin@office-box` and relays the packets to the server's UDP port 4500. If SSH drops, it reconnects every 5 seconds. Pass extra ssh options after `--`, for example `-- -p 2222 -i ~/.ssh/key`. To bridge several clients from one PC at once, give each one its own `--port`.
+
+**3. Paste the client command on the client.** Besides the usual setup, it installs a small Python helper as the `swanlink-sshudp` service and points strongSwan at it (`right=127.0.0.1`, `rightikeport=14500`, `forceencaps=yes`). `swanlink status` on the client shows whether the bridge is connected.
+
+Things to know:
+
+- The tunnel is only up while the bridge runs. Stopping it, or losing the PC's network, drops the client back to its normal connection.
+- IPsec now runs over TCP, so expect it to be slower than a direct connection, especially on lossy links.
+- The client's sshd must allow TCP forwarding (`AllowTcpForwarding yes`, the default).
+- If the PC's network drops without closing the SSH session, the client's sshd keeps port 14501 until it notices, and new bridge connections fail with "remote port forwarding failed". The bridge retries on its own. To shorten the wait, set `ClientAliveInterval 15` and `ClientAliveCountMax 3` in the client's `/etc/ssh/sshd_config`.
+- To go back to a direct connection, run `sudo swanlink show office-box` on the server and paste the new command on the client. `swanlink remove` also removes the helper.
 
 ## Copying to the clipboard
 
@@ -191,6 +233,7 @@ The command is a gzip+base64 encoded shell script that contains the client certi
 | Client tunnel doesn't come up | `sudo journalctl -u strongswan-starter -n 50` on the client and `sudo journalctl -u ipsec -n 50` on the server. Make sure UDP 500 and 4500 are open on the server and its cloud firewall |
 | Host IP is right but containers aren't | `sudo iptables -t nat -L POSTROUTING -n \| grep swanlink`. The SNAT rule must be there |
 | Some sites hang (large pages, TLS) | MTU problem. Check that the `TCPMSS` rules exist in `iptables -t mangle -L -n` |
+| `--via-ssh` client stays down | On the client: `swanlink status` shows the bridge state, and `journalctl -u swanlink-sshudp -n 20` should show "stream connected". If it doesn't, check the `swanlink bridge` output on your PC |
 | Lost SSH to the client after connecting | Your SSH source is now routed through the VPN. Connect through the VPN server's IP, or add a route for your admin IP through the original gateway |
 
 ## Credits

@@ -13,7 +13,7 @@
 
 set -Eeuo pipefail
 
-VERSION="1.1.2"
+VERSION="1.2.0"
 REPO="${SWANLINK_REPO:-syblock/swanlink}"
 BRANCH="${SWANLINK_BRANCH:-main}"
 RAW_URL="https://raw.githubusercontent.com/${REPO}/${BRANCH}"
@@ -31,6 +31,14 @@ REVOKED_FILE="$STATE_DIR/revoked"
 CONN="swanlink"
 LEGACY_CONNS=(cgvpn)
 STRONGSWAN_IPSEC="/usr/sbin/ipsec"
+
+# SSH bridge (add --via-ssh, bridge): strongSwan on the client sends IKEv2 to a
+# local UDP port. A helper carries those datagrams over TCP, through an SSH
+# reverse forward, to a machine that can reach the VPN server.
+SSH_UDP_PORT=14500   # on the client: strongSwan -> helper (UDP, 127.0.0.1)
+SSH_TCP_PORT=14501   # on the client: helper -> ssh -R end (TCP, 127.0.0.1)
+SSH_HELPER="$STATE_DIR/udptcp.py"
+SSH_UNIT="/etc/systemd/system/swanlink-sshudp.service"
 
 # ---------------------------------------------------------------------------
 # Output helpers (all human messages go to stderr, so stdout stays clean)
@@ -152,13 +160,199 @@ server_id() {
 # Client payload: the script that runs on the client machine
 # ---------------------------------------------------------------------------
 
-# build_payload <connect_to> <srv_id> <ca_cert> <client_cert> <client_key>
+# UDP<->TCP shim for the SSH bridge. Runs on the client (installed by the
+# payload as $SSH_HELPER) and on the bridge machine (`swanlink bridge`).
+udptcp_py() {
+  cat << 'PY'
+#!/usr/bin/env python3
+# swanlink UDP<->TCP shim. Carries IKEv2 and ESP-in-UDP datagrams over a TCP
+# stream, each prefixed with its 2-byte length, so they can ride an SSH
+# port forward.
+#   client UDP_PORT TCP_PORT       VPN client: strongSwan sends to
+#                                  127.0.0.1:UDP_PORT, the stream goes to
+#                                  127.0.0.1:TCP_PORT (the ssh -R end)
+#   bridge TCP_PORT HOST UDP_PORT  bridge machine: accepts the stream on
+#                                  127.0.0.1:TCP_PORT, talks UDP to HOST
+import select
+import socket
+import struct
+import sys
+import time
+
+
+def log(msg):
+    print("swanlink-udptcp: " + msg, file=sys.stderr, flush=True)
+
+
+def tcp_setup(s):
+    s.settimeout(None)
+    s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+
+
+def run(udp, peer, learn_peer, connect_to=None, listener=None):
+    # One UDP socket for the whole run, so the VPN server always sees the
+    # same source port, even when the TCP stream reconnects.
+    tcp = None
+    buf = b""
+    retry_at = 0.0
+    while True:
+        if tcp is None and connect_to and time.monotonic() >= retry_at:
+            try:
+                tcp = socket.create_connection(connect_to, timeout=5)
+                tcp_setup(tcp)
+                buf = b""
+                log("stream connected")
+            except OSError:
+                tcp = None
+                retry_at = time.monotonic() + 2
+
+        watch = [udp]
+        if tcp is not None:
+            watch.append(tcp)
+        if listener is not None:
+            watch.append(listener)
+        ready = select.select(watch, [], [], 1)[0]
+
+        if listener is not None and listener in ready:
+            new, _ = listener.accept()
+            tcp_setup(new)
+            if tcp is not None:
+                tcp.close()
+            tcp, buf = new, b""
+            log("stream connected")
+            continue
+
+        if udp in ready:
+            try:
+                data, addr = udp.recvfrom(65535)
+            except OSError:
+                data, addr = None, None
+            if data is not None:
+                if learn_peer:
+                    peer = addr
+                elif addr != peer:
+                    data = None
+            if data is not None and tcp is not None:
+                try:
+                    tcp.sendall(struct.pack("!H", len(data)) + data)
+                except OSError:
+                    tcp.close()
+                    tcp = None
+                    log("stream lost")
+
+        if tcp is not None and tcp in ready:
+            try:
+                chunk = tcp.recv(65536)
+            except OSError:
+                chunk = b""
+            if not chunk:
+                tcp.close()
+                tcp = None
+                log("stream lost")
+                retry_at = time.monotonic() + 1
+                continue
+            buf += chunk
+            while len(buf) >= 2:
+                size = struct.unpack("!H", buf[:2])[0]
+                if len(buf) < 2 + size:
+                    break
+                pkt, buf = buf[2:2 + size], buf[2 + size:]
+                if peer is not None:
+                    try:
+                        udp.sendto(pkt, peer)
+                    except OSError:
+                        pass
+
+
+def main():
+    args = sys.argv[1:]
+    udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    if len(args) == 3 and args[0] == "client":
+        udp.bind(("127.0.0.1", int(args[1])))
+        run(udp, None, True, connect_to=("127.0.0.1", int(args[2])))
+    elif len(args) == 4 and args[0] == "bridge":
+        server = (socket.gethostbyname(args[2]), int(args[3]))
+        listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        listener.bind(("127.0.0.1", int(args[1])))
+        listener.listen(4)
+        log("forwarding to %s:%d" % server)
+        run(udp, server, False, listener=listener)
+    else:
+        sys.exit("usage: udptcp.py client UDP_PORT TCP_PORT"
+                 " | bridge TCP_PORT HOST UDP_PORT")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except KeyboardInterrupt:
+        pass
+PY
+}
+
+# build_payload <connect_to> <srv_id> <ca_cert> <client_cert> <client_key> [via_ssh]
 # connect_to is where the client sends packets (the server, or a relay);
 # srv_id is the identity in the server certificate and never changes.
+# via_ssh=1 makes the client reach the server through `swanlink bridge`
+# (connect_to is then ignored).
 # Everything is expanded here on the server, except \$-escaped parts which
 # are evaluated on the client.
 build_payload() {
-  local RIGHT=$1 SRV_ID=$2 CA_CERT=$3 CLIENT_CERT=$4 CLIENT_KEY=$5
+  local RIGHT=$1 SRV_ID=$2 CA_CERT=$3 CLIENT_CERT=$4 CLIENT_KEY=$5 VIA_SSH=${6:-0}
+  # SSH bridge additions. Each one is appended to the end of an existing line,
+  # so the default payload stays byte-for-byte what it was. Their values are
+  # not re-expanded inside the heredoc: they reach the client as written.
+  local SSH_CONN="" SSH_UP="" SSH_DOWN="" SSH_INSTALL="" SSH_WAIT="" SSH_HINT="" helper_b64
+  if [ "$VIA_SSH" = 1 ]; then
+    RIGHT=127.0.0.1
+    helper_b64=$(udptcp_py | gzip -9 | base64 -w0)
+    SSH_CONN=$(printf '\n    rightikeport=%s\n    forceencaps=yes' "$SSH_UDP_PORT")
+    # The peer is 127.0.0.1, so strongSwan's route would point at lo.
+    # Send tunnel traffic out of the real default gateway instead.
+    SSH_UP=$(cat << 'X'
+
+    GW=$(ip -4 route show table main default | head -n1 | grep -oE '(via [0-9.]+ )?dev [^ ]+')
+    [ -n "$GW" ] && ip route replace default $GW src $PLUTO_MY_SOURCEIP table 220
+X
+)
+    SSH_DOWN=$'\n    ip route del default table 220 2>/dev/null'
+    SSH_INSTALL=$(cat << X
+
+# SSH bridge helper: strongSwan (UDP 127.0.0.1:$SSH_UDP_PORT) <-> ssh -R end (TCP 127.0.0.1:$SSH_TCP_PORT)
+command -v python3 >/dev/null || apt-get install -y -qq python3 >/dev/null
+install -d -m 755 $STATE_DIR
+echo $helper_b64 | base64 -d | gunzip > $SSH_HELPER
+chmod 755 $SSH_HELPER
+cat > $SSH_UNIT << 'U'
+[Unit]
+Description=swanlink SSH bridge helper (IKEv2 over TCP)
+After=network.target
+
+[Service]
+ExecStart=/usr/bin/python3 $SSH_HELPER client $SSH_UDP_PORT $SSH_TCP_PORT
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target
+U
+systemctl daemon-reload
+systemctl enable swanlink-sshudp >/dev/null 2>&1 || true
+systemctl restart swanlink-sshudp
+X
+)
+    SSH_WAIT=$(printf '\n%s' "for i in \$(seq 1 15); do $STRONGSWAN_IPSEC status $CONN 2>/dev/null | grep -q INSTALLED && break; sleep 2; done")
+    SSH_HINT=$(cat << X
+
+echo
+echo "This client reaches the VPN server through an SSH bridge. If the tunnel is"
+echo "down, run this on a machine that can reach $SRV_ID and can SSH here:"
+echo "  swanlink bridge <user>@<this-host> $SRV_ID"
+X
+)
+  fi
   cat << SCRIPT
 set -e
 # Refuse to run on a box that's actively serving Libreswan VPN
@@ -196,13 +390,13 @@ MSS="-p tcp --tcp-flags SYN,RST SYN -m comment --comment $CONN -j TCPMSS --set-m
 case "\$PLUTO_VERB" in
   up-client)
     ip rule show | grep -q suppress_prefixlength || ip rule add lookup main suppress_prefixlength 0 priority 200
-    iptables -t nat -C POSTROUTING \$NAT 2>/dev/null || iptables -t nat -I POSTROUTING 1 \$NAT
+    iptables -t nat -C POSTROUTING \$NAT 2>/dev/null || iptables -t nat -I POSTROUTING 1 \$NAT$SSH_UP
     for CH in FORWARD OUTPUT; do
       iptables -t mangle -C \$CH \$MSS 2>/dev/null || iptables -t mangle -I \$CH 1 \$MSS
     done ;;
   down-client)
     ip rule del lookup main suppress_prefixlength 0 priority 200 2>/dev/null
-    iptables -t nat -D POSTROUTING \$NAT 2>/dev/null
+    iptables -t nat -D POSTROUTING \$NAT 2>/dev/null$SSH_DOWN
     for CH in FORWARD OUTPUT; do iptables -t mangle -D \$CH \$MSS 2>/dev/null; done ;;
 esac
 exit 0
@@ -225,7 +419,7 @@ conn $CONN
     leftcert=$CONN-client.pem
     leftupdown=/etc/ipsec.d/$CONN-updown.sh
     right=$RIGHT
-    rightid=$SRV_ID
+    rightid=$SRV_ID$SSH_CONN
     rightauth=pubkey
     rightsubnet=0.0.0.0/0
     dpdaction=restart
@@ -235,9 +429,9 @@ conn $CONN
 X
 echo ': RSA $CONN-client.key' > /etc/ipsec.secrets
 chmod 600 /etc/ipsec.secrets
-systemctl enable strongswan-starter >/dev/null 2>&1 || true
+systemctl enable strongswan-starter >/dev/null 2>&1 || true$SSH_INSTALL
 /usr/sbin/ipsec restart
-sleep 6
+sleep 6$SSH_WAIT
 /usr/sbin/ipsec status $CONN
 echo "Routing rule:     \$(ip rule show | grep suppress_prefixlength || echo MISSING)"
 echo "Host IP now:      \$(curl -4 -s --max-time 8 https://api.ipify.org) (expected: $SRV_ID)"
@@ -247,13 +441,13 @@ fi
 echo
 echo "Manage this tunnel:  install swanlink (curl -fsSL $RAW_URL/install.sh | sudo bash)"
 echo "                     then: swanlink up | down | status | remove"
-echo "Without swanlink:    sudo ipsec down $CONN   /   sudo ipsec up $CONN"
+echo "Without swanlink:    sudo ipsec down $CONN   /   sudo ipsec up $CONN"$SSH_HINT
 SCRIPT
 }
 
-# make_client_command <name> <connect_to> <srv_id> <use_sudo>
+# make_client_command <name> <connect_to> <srv_id> <use_sudo> [via_ssh]
 make_client_command() {
-  local name=$1 connect_to=$2 srv_id=$3 use_sudo=$4
+  local name=$1 connect_to=$2 srv_id=$3 use_sudo=$4 via_ssh=${5:-0}
   local pass ca cert key payload runner
   mk_tmp
   pass=$(openssl rand -hex 16)
@@ -270,7 +464,7 @@ make_client_command() {
     die "Failed to export certificates for '$name'"
   fi
 
-  payload=$(build_payload "$connect_to" "$srv_id" "$ca" "$cert" "$key")
+  payload=$(build_payload "$connect_to" "$srv_id" "$ca" "$cert" "$key" "$via_ssh")
   runner="bash"
   [ "$use_sudo" = 1 ] && runner="sudo bash"
   printf 'echo %s | base64 -d | gunzip | %s\n' \
@@ -354,13 +548,14 @@ cmd_setup() {
   hint "  sudo swanlink add <client-name>"
 }
 
-# Parses options shared by add/show. Sets: OPT_SERVER OPT_VIA OPT_OUT OPT_RAW OPT_COPY OPT_SUDO ARG_NAME
+# Parses options shared by add/show. Sets: OPT_SERVER OPT_VIA OPT_VIA_SSH OPT_OUT OPT_RAW OPT_COPY OPT_SUDO ARG_NAME
 parse_client_opts() {
-  OPT_SERVER="" OPT_VIA="" OPT_OUT="" OPT_RAW=0 OPT_COPY=1 OPT_SUDO=1 ARG_NAME=""
+  OPT_SERVER="" OPT_VIA="" OPT_VIA_SSH=0 OPT_OUT="" OPT_RAW=0 OPT_COPY=1 OPT_SUDO=1 ARG_NAME=""
   while [ $# -gt 0 ]; do
     case $1 in
       --server)  OPT_SERVER=${2:?--server needs a value}; shift ;;
       --via)     OPT_VIA=${2:?--via needs a relay address}; shift ;;
+      --via-ssh) OPT_VIA_SSH=1 ;;
       -o|--out)  OPT_OUT=${2:?--out needs a file}; shift ;;
       --raw)     OPT_RAW=1; OPT_COPY=0 ;;
       --no-copy) OPT_COPY=0 ;;
@@ -373,14 +568,22 @@ parse_client_opts() {
   done
   [ -n "$ARG_NAME" ] || { usage_client; exit 1; }
   valid_name "$ARG_NAME"
+  if [ -n "$OPT_VIA" ] && [ "$OPT_VIA_SSH" = 1 ]; then
+    die "--via and --via-ssh can't be combined. Run 'swanlink bridge' on the relay box instead."
+  fi
 }
 
 emit_client_command() {
   local name=$1 srv target cmd how
   srv=${OPT_SERVER:-$(server_id)}
   target=$srv
-  [ -n "$OPT_VIA" ] && target="$OPT_VIA, relay to $srv"
-  cmd=$(make_client_command "$name" "${OPT_VIA:-$srv}" "$srv" "$OPT_SUDO")
+  if [ "${OPT_VIA_SSH:-0}" = 1 ]; then
+    target="SSH bridge to $srv"
+    cmd=$(make_client_command "$name" 127.0.0.1 "$srv" "$OPT_SUDO" 1)
+  else
+    [ -n "$OPT_VIA" ] && target="$OPT_VIA, relay to $srv"
+    cmd=$(make_client_command "$name" "${OPT_VIA:-$srv}" "$srv" "$OPT_SUDO")
+  fi
 
   if [ -n "$OPT_OUT" ]; then
     (umask 077; printf '%s\n' "$cmd" > "$OPT_OUT")
@@ -411,6 +614,10 @@ emit_client_command() {
   fi
   [ -n "$OPT_OUT" ] && ok "Saved to $OPT_OUT (mode 600)."
   warn "This command contains the client's private key. Treat it like a password."
+  if [ "${OPT_VIA_SSH:-0}" = 1 ]; then
+    hint "The client needs an SSH bridge. On a machine that reaches $srv and can SSH"
+    hint "to the client, run (no root needed):  swanlink bridge <user>@<client> $srv"
+  fi
   hint "One client name per machine: two machines sharing a cert kick each other off."
 }
 
@@ -535,11 +742,27 @@ tunnel_up() { "$STRONGSWAN_IPSEC" status "$1" 2>/dev/null | grep -q 'INSTALLED';
 
 public_ip() { curl -4 -s --max-time 8 https://api.ipify.org 2>/dev/null || echo "unknown"; }
 
+# State of the SSH bridge on a --via-ssh client
+ssh_bridge_state() {
+  if ! systemctl is-active swanlink-sshudp >/dev/null 2>&1; then
+    echo "helper not running; see: journalctl -u swanlink-sshudp"
+  elif ss -Htn state established "( dport = :$SSH_TCP_PORT )" 2>/dev/null | grep -q .; then
+    echo "connected"
+  else
+    echo "waiting for 'swanlink bridge'"
+  fi
+}
+
 client_status() {
-  local server right state
+  local server right state auto
   right=$(grep -m1 -oP '^\s*right=\K\S+' /etc/ipsec.conf || echo "?")
   server=$(grep -m1 -oP '^\s*rightid=\K\S+' /etc/ipsec.conf || echo "$right")
-  [ "$right" != "$server" ] && server="$server (via relay $right)"
+  if [ "$right" = 127.0.0.1 ]; then
+    server="$server (via SSH bridge: $(ssh_bridge_state))"
+  elif [ "$right" != "$server" ]; then
+    server="$server (via relay $right)"
+  fi
+  auto=$(systemctl is-enabled strongswan-starter 2>/dev/null) || true
   if tunnel_up "$CLIENT_CONN"; then
     state="${C_GREEN}up${C_RESET}"
   else
@@ -548,7 +771,7 @@ client_status() {
   printf '%sRole:%s      VPN client (strongSwan, conn "%s")\n' "$C_BOLD" "$C_RESET" "$CLIENT_CONN"
   printf '%sServer:%s    %s\n' "$C_BOLD" "$C_RESET" "$server"
   printf '%sTunnel:%s    %s\n' "$C_BOLD" "$C_RESET" "$state"
-  printf '%sAutostart:%s %s\n' "$C_BOLD" "$C_RESET" "$(systemctl is-enabled strongswan-starter 2>/dev/null || echo unknown)"
+  printf '%sAutostart:%s %s\n' "$C_BOLD" "$C_RESET" "${auto:-unknown}"
   printf '%sPublic IP:%s %s\n' "$C_BOLD" "$C_RESET" "$(public_ip)"
 }
 
@@ -611,6 +834,11 @@ cmd_remove() {
   "$STRONGSWAN_IPSEC" down "$CLIENT_CONN" >/dev/null 2>&1 || true
   systemctl disable --now strongswan-starter >/dev/null 2>&1 || true
   ip rule del lookup main suppress_prefixlength 0 priority 200 2>/dev/null || true
+  if [ -f "$SSH_UNIT" ]; then
+    systemctl disable --now swanlink-sshudp >/dev/null 2>&1 || true
+    rm -f "$SSH_UNIT" "$SSH_HELPER"
+    systemctl daemon-reload
+  fi
 
   local c
   for c in "$CONN" "${LEGACY_CONNS[@]}"; do
@@ -828,6 +1056,57 @@ cmd_relay() {
 }
 
 # ---------------------------------------------------------------------------
+# SSH bridge (run on a machine that can reach the VPN server and SSH to a
+# client created with --via-ssh)
+# ---------------------------------------------------------------------------
+
+BRIDGE_PID=""
+bridge_stop() {
+  [ -n "$BRIDGE_PID" ] && kill "$BRIDGE_PID" 2>/dev/null
+  cleanup
+}
+
+cmd_bridge() {
+  local target="" server="" port=$SSH_TCP_PORT ssh_opts=()
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --port) port=${2:?--port needs a value}; shift ;;
+      -h|--help) usage_bridge; return 0 ;;
+      --) shift; ssh_opts=("$@"); break ;;
+      -*) die "Unknown option for bridge: $1" ;;
+      *)
+        if [ -z "$target" ]; then target=$1
+        elif [ -z "$server" ]; then server=$1
+        else die "Unexpected argument: $1"
+        fi ;;
+    esac
+    shift
+  done
+  [ -n "$target" ] && [ -n "$server" ] || { usage_bridge; exit 1; }
+  [[ $port =~ ^[0-9]+$ ]] || die "--port needs a number"
+  need_cmd ssh python3
+
+  mk_tmp
+  trap bridge_stop EXIT
+  trap 'exit 130' INT TERM
+  udptcp_py > "$TMP/udptcp.py"
+  python3 "$TMP/udptcp.py" bridge "$port" "$server" 4500 &
+  BRIDGE_PID=$!
+  sleep 1
+  kill -0 "$BRIDGE_PID" 2>/dev/null || die "UDP helper failed to start. Is local port $port in use? Try --port."
+
+  info "Bridge: $target 127.0.0.1:$SSH_TCP_PORT -> ssh -> 127.0.0.1:$port here -> $server UDP 4500"
+  hint "Keep this running. Ctrl-C stops it, and the client's tunnel goes down."
+  while true; do
+    ssh -N -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=3 \
+      -R "127.0.0.1:$SSH_TCP_PORT:127.0.0.1:$port" ${ssh_opts[@]+"${ssh_opts[@]}"} "$target" || true
+    kill -0 "$BRIDGE_PID" 2>/dev/null || die "UDP helper exited."
+    warn "SSH session ended; reconnecting in 5s (Ctrl-C to stop)."
+    sleep 5
+  done
+}
+
+# ---------------------------------------------------------------------------
 # Shared commands
 # ---------------------------------------------------------------------------
 
@@ -1036,6 +1315,10 @@ Client commands (run on a machine connected with a swanlink command):
   enable | disable     Turn autostart on boot on / off
   remove [-y]          Remove the tunnel config from this machine
 
+Bridge (run on any machine that reaches the VPN server and can SSH to a client):
+  bridge <user@client> <vpn-server> [--port N] [-- SSH_OPTIONS]
+                       Carry a --via-ssh client's IKEv2 over SSH (no root needed)
+
 Relay commands (run on a box that forwards to the VPN server; may also be a client):
   relay <vpn-server> [--iptables]
                        Forward UDP 500/4500 to the VPN server (nginx by default,
@@ -1053,6 +1336,7 @@ Both:
 Options for add/show:
   --server ADDR        Server identity/address (default: server's IKEv2 ID)
   --via RELAY          Connect through a relay at RELAY instead of directly
+  --via-ssh            Connect through an SSH bridge (see 'swanlink bridge')
   -o, --out FILE       Also save the command to FILE (mode 600)
   --raw                Print only the command (no colors, no clipboard)
   --no-copy            Do not copy to clipboard
@@ -1064,6 +1348,8 @@ Examples:
   sudo swanlink show office-box --raw > office-box.cmd
   sudo swanlink relay 203.0.113.10          # on the relay box
   sudo swanlink add office-box --via 198.51.100.7
+  sudo swanlink add office-box --via-ssh
+  swanlink bridge admin@office-box 203.0.113.10   # on your PC
   sudo swanlink down
 EOF
 }
@@ -1099,9 +1385,28 @@ local tunnel is down.
 EOF
 }
 
+usage_bridge() {
+  cat << EOF
+Usage: swanlink bridge <user@client> <vpn-server> [--port N] [-- SSH_OPTIONS]
+
+For a client created with 'swanlink add <name> --via-ssh', on a network that
+blocks IKEv2 but allows SSH. Run this on a machine that can reach the VPN
+server over UDP and can SSH to the client. No root needed; needs ssh and
+python3.
+
+It opens 'ssh -R 127.0.0.1:$SSH_TCP_PORT:127.0.0.1:N <user@client>' and relays
+the client's IKEv2 packets between that stream and <vpn-server> UDP 4500.
+It reconnects when SSH drops. Stop it with Ctrl-C.
+
+  --port N        Local TCP port on this machine (default $SSH_TCP_PORT). Use a
+                  different one per client when bridging several at once
+  -- SSH_OPTIONS  Extra options for ssh, e.g. -- -p 2222 -i ~/.ssh/key
+EOF
+}
+
 usage_client() {
   cat << 'EOF'
-Usage: swanlink add|show <name> [--server ADDR] [--via RELAY] [-o FILE] [--raw] [--no-copy] [--no-sudo]
+Usage: swanlink add|show <name> [--server ADDR] [--via RELAY | --via-ssh] [-o FILE] [--raw] [--no-copy] [--no-sudo]
 
 Use a unique name per client machine.
 EOF
@@ -1125,6 +1430,7 @@ main() {
     disable)              cmd_disable ;;
     remove)               cmd_remove "$@" ;;
     relay)                cmd_relay "$@" ;;
+    bridge)               cmd_bridge "$@" ;;
     status)               cmd_status ;;
     update|self-update)   cmd_update ;;
     uninstall)            cmd_uninstall "$@" ;;
