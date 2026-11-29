@@ -13,7 +13,7 @@
 
 set -Eeuo pipefail
 
-VERSION="1.2.1"
+VERSION="1.2.2"
 REPO="${SWANLINK_REPO:-syblock/swanlink}"
 BRANCH="${SWANLINK_BRANCH:-main}"
 RAW_URL="https://raw.githubusercontent.com/${REPO}/${BRANCH}"
@@ -39,6 +39,9 @@ SSH_UDP_PORT=14500   # on the client: strongSwan -> helper (UDP, 127.0.0.1)
 SSH_TCP_PORT=14501   # on the client: helper -> ssh -R end (TCP, 127.0.0.1)
 SSH_HELPER="$STATE_DIR/udptcp.py"
 SSH_UNIT="/etc/systemd/system/swanlink-sshudp.service"
+# The peer is 127.0.0.1, a local address, so strongSwan would swap left and
+# right and wait for the server to call in. This turns that off.
+SSH_NOSWAP="/etc/strongswan.d/swanlink-sshbridge.conf"
 
 # ---------------------------------------------------------------------------
 # Output helpers (all human messages go to stderr, so stdout stays clean)
@@ -173,11 +176,20 @@ udptcp_py() {
 #                                  127.0.0.1:TCP_PORT (the ssh -R end)
 #   bridge TCP_PORT HOST UDP_PORT  bridge machine: accepts the stream on
 #                                  127.0.0.1:TCP_PORT, talks UDP to HOST
+#
+# The bridge always talks to the server's UDP 4500, where IKE messages carry
+# a 4-byte zero "non-ESP marker". strongSwan sends its first messages from
+# port 500 without one, so the client side adds the marker to those and
+# strips it from the replies. After NAT detection strongSwan moves to port
+# 4500 and adds the marker itself.
 import select
 import socket
 import struct
 import sys
 import time
+
+
+NON_ESP = b"\0\0\0\0"
 
 
 def log(msg):
@@ -231,6 +243,8 @@ def run(udp, peer, learn_peer, connect_to=None, listener=None):
             if data is not None:
                 if learn_peer:
                     peer = addr
+                    if addr[1] == 500:
+                        data = NON_ESP + data
                 elif addr != peer:
                     data = None
             if data is not None and tcp is not None:
@@ -258,6 +272,10 @@ def run(udp, peer, learn_peer, connect_to=None, listener=None):
                 if len(buf) < 2 + size:
                     break
                 pkt, buf = buf[2:2 + size], buf[2 + size:]
+                if learn_peer and peer is not None and peer[1] == 500:
+                    if pkt[:4] != NON_ESP:
+                        continue  # ESP or keepalive; not for port 500
+                    pkt = pkt[4:]
                 if peer is not None:
                     try:
                         udp.sendto(pkt, peer)
@@ -341,6 +359,7 @@ U
 systemctl daemon-reload
 systemctl enable swanlink-sshudp >/dev/null 2>&1 || true
 systemctl restart swanlink-sshudp
+echo 'charon { plugins { stroke { allow_swap = no } } }' > $SSH_NOSWAP
 X
 )
     SSH_WAIT=$(printf '\n%s' "for i in \$(seq 1 15); do $STRONGSWAN_IPSEC status $CONN 2>/dev/null | grep -q INSTALLED && break; sleep 2; done")
@@ -836,7 +855,7 @@ cmd_remove() {
   ip rule del lookup main suppress_prefixlength 0 priority 200 2>/dev/null || true
   if [ -f "$SSH_UNIT" ]; then
     systemctl disable --now swanlink-sshudp >/dev/null 2>&1 || true
-    rm -f "$SSH_UNIT" "$SSH_HELPER"
+    rm -f "$SSH_UNIT" "$SSH_HELPER" "$SSH_NOSWAP"
     systemctl daemon-reload
   fi
 

@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.2.2 — 2026-11-29
+
+- Fix `--via-ssh` clients never connecting. strongSwan saw that the peer (`127.0.0.1`) is a local address and swapped the ends of the connection ("unable to resolve %any"). The client command now sets `charon.plugins.stroke.allow_swap = no` in `/etc/strongswan.d/swanlink-sshbridge.conf`.
+- Fix the SSH bridge dropping strongSwan's first IKE messages. They leave from port 500 without the non-ESP marker that the server's UDP 4500 expects, so the client helper now adds the marker and strips it from replies.
+
 ## 1.2.1 — 2026-11-29
 
 - The client command and `relay` (when it installs nginx) no longer stop when `apt-get update` fails, for example when a third-party repo such as Docker's answers 403. They print a warning and install from the cached package lists. If a package really can't be installed, `apt-get install` still stops the script.
