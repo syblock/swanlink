@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.2.1 — 2026-11-29
+
+- The client command and `relay` (when it installs nginx) no longer stop when `apt-get update` fails, for example when a third-party repo such as Docker's answers 403. They print a warning and install from the cached package lists. If a package really can't be installed, `apt-get install` still stops the script.
+
 ## 1.2.0 — 2026-11-29
 
 - New `add --via-ssh` and `bridge` for networks that block IKEv2 but allow SSH. The client's strongSwan talks to a local helper (`swanlink-sshudp`), which carries IKEv2 over an SSH reverse forward. `swanlink bridge <user@client> <vpn-server>`, run on a machine that can reach the server, sends it on to the server's UDP 4500. Docker traffic still goes through the tunnel. The default client command is unchanged.
