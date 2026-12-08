@@ -13,7 +13,7 @@
 
 set -Eeuo pipefail
 
-VERSION="1.5.0"
+VERSION="1.5.1"
 REPO="${SWANLINK_REPO:-syblock/swanlink}"
 BRANCH="${SWANLINK_BRANCH:-main}"
 RAW_URL="https://raw.githubusercontent.com/${REPO}/${BRANCH}"
@@ -1563,6 +1563,12 @@ client_probe() {
     direct|ssh|tcp|tls|reverse) ;;
     *) [[ " $SL_RELAYS " == *" $SL_MODE "* ]] || specs+=("$SL_MODE:udp:$SL_MODE:500") ;;
   esac
+  # Clients provisioned before 1.5.0 have no env file and don't know what the
+  # server offers: try `swanlink serve` on its default ports
+  if [ ! -f "$CLIENT_ENV" ]; then
+    SL_TCP_PORT=${SL_TCP_PORT:-$SERVE_TCP_PORT}
+    SL_TLS_PORT=${SL_TLS_PORT:-$SERVE_TLS_PORT}
+  fi
   [ -n "$SL_TCP_PORT" ] && specs+=("tcp:tcp:$SL_SERVER:$SL_TCP_PORT")
   [ -n "$SL_TLS_PORT" ] && specs+=("tls:tls:$SL_SERVER:$SL_TLS_PORT${SL_SNI:+:$SL_SNI}")
   [ "$SL_MODE" = ssh ] && specs+=("ssh:local:127.0.0.1:$SSH_UDP_PORT")

@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.5.1 — 2026-12-09
+
+- Clients provisioned before 1.5.0 now find `swanlink serve` without a new command from the server: `swanlink test` and `via auto` also try tcp and tls on the default ports (14501, 14502) when the client has no `/etc/swanlink/client.env`. So on an old client, `sudo swanlink update && sudo swanlink via auto` is enough for tcp/tls. Reverse still needs a new command (`swanlink show <name> --reverse ...`), because only the server knows the client's token.
+
 ## 1.5.0 — 2026-12-09
 
 - New: several ways to reach the server, for networks that drop IKEv2. All of them carry the same IKEv2 and IPsec packets, so the whole host and Docker still go through the VPN.

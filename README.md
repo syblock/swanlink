@@ -187,7 +187,7 @@ Things to know:
 - For `reverse`, the client listens on the port and opens it in ufw for the server's IP only. The server proves itself with a per-client token from the command. Pick a port the client's network lets in; in some data centers only a few ports, such as 8080, are open. Each client keeps a fixed UDP port on the server (`127.0.0.2`), so restarting its dialer (`swanlink-reverse@NAME`) doesn't break the tunnel.
 - `tcp`, `tls`, `reverse` and `ssh` run IPsec over TCP, so they are slower than UDP on lossy links. `auto` prefers UDP when both work about equally well.
 - The server's methods are read when the command is made. After `serve` or a new relay, run `swanlink show <name>` and paste the new command on the client.
-- Clients set up before 1.5.0 can use `swanlink via tcp` or `via tls` with the default ports after installing swanlink.
+- Clients set up before 1.5.0: run `sudo swanlink update && sudo swanlink via auto`. It also tries `tcp` and `tls` on the default ports. For `reverse`, the client needs a new command (`swanlink show <name> --reverse ...`), because only the server knows its token.
 
 ## Connecting through a relay
 
