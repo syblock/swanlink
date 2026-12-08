@@ -13,7 +13,7 @@
 
 set -Eeuo pipefail
 
-VERSION="1.6.2"
+VERSION="1.6.3"
 REPO="${SWANLINK_REPO:-syblock/swanlink}"
 BRANCH="${SWANLINK_BRANCH:-main}"
 RAW_URL="https://raw.githubusercontent.com/${REPO}/${BRANCH}"
@@ -2456,8 +2456,35 @@ reverse_offer_ports() {
 
 # Client: let the server find a port that reaches this machine, then switch
 # to the reverse method on it.
+OFFER_PID_FILE=/run/swanlink-offer.pid
+OFFER_PY="" OFFER_SIP="" OFFER_PAUSED=0 OFFER_OPENED=()
+
+# Undo what an offer changed: stop its listener, delete the ufw rules it
+# added, start the paused reverse helper again (unless $1 = switched).
+offer_cleanup() {
+  local p
+  if [ -n "$OFFER_PY" ]; then
+    kill "$OFFER_PY" 2>/dev/null || true
+    wait "$OFFER_PY" 2>/dev/null || true
+    OFFER_PY=""
+  fi
+  if [ ${#OFFER_OPENED[@]} -gt 0 ]; then
+    info "Closing the offered ports in ufw"
+    for p in "${OFFER_OPENED[@]}"; do
+      ufw_close "$p" "$OFFER_SIP" swanlink-offer
+    done
+    OFFER_OPENED=()
+  fi
+  # After a switch, client_switch has started the helper on the new port
+  if [ "$OFFER_PAUSED" = 1 ] && [ "${1:-}" != switched ]; then
+    systemctl start swanlink-sshudp
+  fi
+  OFFER_PAUSED=0
+  rm -f "$OFFER_PID_FILE"
+}
+
 reverse_offer() {
-  local ports="" ip="" name cert token list out port helper p opened=()
+  local ports="" ip="" name cert token list out port helper p old
   while [ $# -gt 0 ]; do
     case $1 in
       --ports) ports=${2:?--ports needs a list}; shift ;;
@@ -2469,8 +2496,22 @@ reverse_offer() {
   need_root reverse
   require_client
   need_cmd python3 openssl curl
+  # One offer at a time: a running one holds the ports, so a second one
+  # would see them as taken.
+  old=$(cat "$OFFER_PID_FILE" 2>/dev/null || true)
+  if [[ $old =~ ^[0-9]+$ ]] && kill -0 "$old" 2>/dev/null; then
+    die "Another 'swanlink reverse offer' is still running (pid $old). Stop it with Ctrl-C there, or: sudo kill $old"
+  fi
+  echo "$BASHPID" > "$OFFER_PID_FILE"
   client_env_load
   [ -n "$SL_SERVER" ] || die "No server address known (no rightid= in /etc/ipsec.conf)."
+  # Rules left by an offer that was killed hard (only ones swanlink added)
+  if ufw_active; then
+    OFFER_SIP=$(resolve_ipv4 "$SL_SERVER")
+    for p in $(ufw status 2>/dev/null | grep -E '# swanlink-offer$' | grep -oP '^\d+' || true); do
+      ufw_close "$p" "$OFFER_SIP" swanlink-offer
+    done
+  fi
   cert="/etc/ipsec.d/certs/$CLIENT_CONN-client.pem"
   name=$(openssl x509 -in "$cert" -noout -subject -nameopt multiline 2>/dev/null \
     | grep -oP 'commonName\s*=\s*\K\S+' | head -n1 || true)
@@ -2483,37 +2524,33 @@ reverse_offer() {
   list=$(reverse_offer_ports "$ports")
   [ -n "$list" ] || die "No free port to offer; pass --ports LIST."
   token=${SL_REVERSE_TOKEN:-$(openssl rand -hex 16)}
-  # Our own reverse helper may hold one of the ports (the current reverse
-  # port, even after `down`). Pause it so that port can be offered too; it
-  # starts again below if the offer fails.
-  local paused=0
-  if [ "$SL_MODE" = reverse ] && systemctl is-active swanlink-sshudp >/dev/null 2>&1; then
-    systemctl stop swanlink-sshudp
-    paused=1
-    info "Paused the reverse helper on port $SL_REVERSE_PORT for the offer"
-  fi
 
   mk_tmp
+  # From here on, Ctrl-C or a failure puts everything back
+  trap 'offer_cleanup; cleanup' EXIT
+  trap 'exit 130' INT TERM
+  # Our own reverse helper may hold one of the ports (the current reverse
+  # port, even after `down`). Pause it so that port can be offered too.
+  if [ "$SL_MODE" = reverse ] && systemctl is-active swanlink-sshudp >/dev/null 2>&1; then
+    systemctl stop swanlink-sshudp
+    OFFER_PAUSED=1
+    info "Paused the reverse helper on port $SL_REVERSE_PORT for the offer"
+  fi
   helper="$TMP/udptcp.py"
   udptcp_py > "$helper"
   out="$TMP/chosen"
   # Open the offered ports to the server only, for the length of the offer.
   # Rules that already exist stay as they are and are not deleted afterwards.
-  local sip=""
   if ufw_active; then
-    sip=$(resolve_ipv4 "$SL_SERVER")
     for p in $list; do
-      ufw_open "$p" "$sip" swanlink-offer && opened+=("$p")
+      ufw_open "$p" "$OFFER_SIP" swanlink-offer && OFFER_OPENED+=("$p")
     done
   fi
   # shellcheck disable=SC2086
   timeout 900 python3 "$helper" offer "$token" $list > "$out" &
-  local pid=$!
+  OFFER_PY=$!
   sleep 1
-  if ! kill -0 "$pid" 2>/dev/null; then
-    [ $paused = 1 ] && systemctl start swanlink-sshudp
-    die "Could not listen on any offered port."
-  fi
+  kill -0 "$OFFER_PY" 2>/dev/null || die "Could not listen on any offered port."
 
   echo >&2
   printf '%s── Run this on the VPN SERVER (%s) ──%s\n' "$C_BOLD" "$SL_SERVER" "$C_RESET" >&2
@@ -2522,20 +2559,13 @@ reverse_offer() {
   echo >&2
   printf '%s────────────────────────────────────────────────%s\n' "$C_BOLD" "$C_RESET" >&2
   warn "The line contains this client's reverse token. Treat it like a password."
-  info "Listening on: $(printf '%s' "$list" | paste -sd' ' -). Waiting for the server (15 minutes)..."
-  wait "$pid" || true
+  info "Listening on: $(printf '%s' "$list" | paste -sd' ' -). Waiting for the server (15 minutes, Ctrl-C to stop)..."
+  wait "$OFFER_PY" || true
+  OFFER_PY=""
   port=$(head -n1 "$out" 2>/dev/null || true)
-  if [ ${#opened[@]} -gt 0 ]; then
-    info "Closing the offered ports in ufw"
-    for p in "${opened[@]}"; do
-      ufw_close "$p" "$sip" swanlink-offer
-    done
-  fi
-  if ! [[ $port =~ ^[0-9]+$ ]]; then
-    [ $paused = 1 ] && systemctl start swanlink-sshudp
-    die "The server didn't pick a port in time. Run 'swanlink reverse offer' again."
-  fi
+  [[ $port =~ ^[0-9]+$ ]] || die "The server didn't pick a port in time. Run 'swanlink reverse offer' again."
   ok "The server picked port $port."
+  offer_cleanup switched
   SL_REVERSE_PORT=$port
   SL_REVERSE_TOKEN=$token
   client_env_set SL_REVERSE_PORT "$port"

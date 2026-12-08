@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.6.3 — 2026-12-09
+
+- `reverse offer`: only one offer runs at a time. A second one used to see the first one's ports as taken and offer almost nothing; it now stops with the first one's pid.
+- `reverse offer`: Ctrl-C or any failure now closes the ufw rules it opened and restarts the paused reverse helper. Rules left by an offer that was killed hard are removed at the next offer (only rules marked `swanlink-offer`).
+
 ## 1.6.2 — 2026-12-09
 
 - Fix: `reverse offer` on a client already using the reverse method left out its current port, because swanlink's own helper still listens there (also after `down`). It now pauses the helper during the offer, so that port is offered too, and starts it again if the offer fails.
