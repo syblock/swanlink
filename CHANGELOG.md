@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.6.2 — 2026-12-09
+
+- Fix: `reverse offer` on a client already using the reverse method left out its current port, because swanlink's own helper still listens there (also after `down`). It now pauses the helper during the offer, so that port is offered too, and starts it again if the offer fails.
+
 ## 1.6.1 — 2026-12-09
 
 - Fix: `reverse offer`, `test` and switching away from `reverse` could delete a ufw rule the user had added for the same port and server IP. swanlink now only deletes rules it added (marked with its comment) and leaves existing rules alone. It never adds or deletes rules other than "PORT/tcp ALLOW from the VPN server".

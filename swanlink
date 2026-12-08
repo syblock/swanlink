@@ -13,7 +13,7 @@
 
 set -Eeuo pipefail
 
-VERSION="1.6.1"
+VERSION="1.6.2"
 REPO="${SWANLINK_REPO:-syblock/swanlink}"
 BRANCH="${SWANLINK_BRANCH:-main}"
 RAW_URL="https://raw.githubusercontent.com/${REPO}/${BRANCH}"
@@ -2483,6 +2483,15 @@ reverse_offer() {
   list=$(reverse_offer_ports "$ports")
   [ -n "$list" ] || die "No free port to offer; pass --ports LIST."
   token=${SL_REVERSE_TOKEN:-$(openssl rand -hex 16)}
+  # Our own reverse helper may hold one of the ports (the current reverse
+  # port, even after `down`). Pause it so that port can be offered too; it
+  # starts again below if the offer fails.
+  local paused=0
+  if [ "$SL_MODE" = reverse ] && systemctl is-active swanlink-sshudp >/dev/null 2>&1; then
+    systemctl stop swanlink-sshudp
+    paused=1
+    info "Paused the reverse helper on port $SL_REVERSE_PORT for the offer"
+  fi
 
   mk_tmp
   helper="$TMP/udptcp.py"
@@ -2501,7 +2510,10 @@ reverse_offer() {
   timeout 900 python3 "$helper" offer "$token" $list > "$out" &
   local pid=$!
   sleep 1
-  kill -0 "$pid" 2>/dev/null || die "Could not listen on any offered port."
+  if ! kill -0 "$pid" 2>/dev/null; then
+    [ $paused = 1 ] && systemctl start swanlink-sshudp
+    die "Could not listen on any offered port."
+  fi
 
   echo >&2
   printf '%s── Run this on the VPN SERVER (%s) ──%s\n' "$C_BOLD" "$SL_SERVER" "$C_RESET" >&2
@@ -2519,7 +2531,10 @@ reverse_offer() {
       ufw_close "$p" "$sip" swanlink-offer
     done
   fi
-  [[ $port =~ ^[0-9]+$ ]] || die "The server didn't pick a port in time. Run 'swanlink reverse offer' again."
+  if ! [[ $port =~ ^[0-9]+$ ]]; then
+    [ $paused = 1 ] && systemctl start swanlink-sshudp
+    die "The server didn't pick a port in time. Run 'swanlink reverse offer' again."
+  fi
   ok "The server picked port $port."
   SL_REVERSE_PORT=$port
   SL_REVERSE_TOKEN=$token
