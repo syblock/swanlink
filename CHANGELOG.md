@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.4.2 — 2026-12-08
+
+- Fix clients where `status` says the tunnel is up but traffic still goes out directly. strongSwan adds its `lookup 220` routing rule only when charon starts, and systemd-networkd deletes rules it didn't create whenever it reconfigures a link (DHCP renew, `netplan apply`). New clients now get `/etc/systemd/networkd.conf.d/swanlink.conf` (`ManageForeignRoutingPolicyRules=no`, `ManageForeignRoutes=no`), and the up/down hook adds the rule back on every connect.
+- Existing clients: `sudo swanlink up` (or `via`) installs the networkd setting, adds the rule to the up/down hook and restores the missing rule, without a new command from the server.
+- `status` shows "up, but traffic bypasses it" when the tunnel is up but the rule is missing. `remove` deletes the networkd setting.
+
 ## 1.4.1 — 2026-11-29
 
 - Fix `down`, `remove` and `via` hanging for minutes when the server can't be reached. `ipsec down` waits for the server to confirm the delete; swanlink now stops waiting after 10 seconds.

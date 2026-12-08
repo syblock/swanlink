@@ -13,7 +13,7 @@
 
 set -Eeuo pipefail
 
-VERSION="1.4.1"
+VERSION="1.4.2"
 REPO="${SWANLINK_REPO:-syblock/swanlink}"
 BRANCH="${SWANLINK_BRANCH:-main}"
 RAW_URL="https://raw.githubusercontent.com/${REPO}/${BRANCH}"
@@ -46,6 +46,17 @@ SSH_NOSWAP_CONF='charon { plugins { stroke { allow_swap = no } } }'
 # Optional server end of the bridge (`swanlink bridge-server`): the bridge
 # machine only forwards TCP, and the VPN server turns it back into UDP.
 BRIDGE_SERVER_UNIT="/etc/systemd/system/swanlink-bridge-server.service"
+
+# strongSwan sends tunnel traffic through routing table 220 and adds the
+# "lookup 220" rule only once, when charon starts. systemd-networkd deletes
+# rules and routes it didn't create whenever it reconfigures a link (DHCP
+# renew, netplan apply), which leaves the tunnel up but unused. This turns
+# that off.
+NETWORKD_DROPIN="/etc/systemd/networkd.conf.d/swanlink.conf"
+NETWORKD_CONF='[Network]
+ManageForeignRoutingPolicyRules=no
+ManageForeignRoutes=no'
+VPN_RULE_UP='ip rule show | grep -q "lookup 220" || ip rule add lookup 220 priority 220'
 
 # ---------------------------------------------------------------------------
 # Output helpers (all human messages go to stderr, so stdout stays clean)
@@ -509,6 +520,7 @@ MSS="-p tcp --tcp-flags SYN,RST SYN -m comment --comment $CONN -j TCPMSS --set-m
 case "\$PLUTO_VERB" in
   up-client)
     ip rule show | grep -q suppress_prefixlength || ip rule add lookup main suppress_prefixlength 0 priority 200
+    $VPN_RULE_UP
     iptables -t nat -C POSTROUTING \$NAT 2>/dev/null || iptables -t nat -I POSTROUTING 1 \$NAT$SSH_UP
     for CH in FORWARD OUTPUT; do
       iptables -t mangle -C \$CH \$MSS 2>/dev/null || iptables -t mangle -I \$CH 1 \$MSS
@@ -548,11 +560,18 @@ conn $CONN
 X
 echo ': RSA $CONN-client.key' > /etc/ipsec.secrets
 chmod 600 /etc/ipsec.secrets
+umask 022
+# Keep systemd-networkd from deleting strongSwan's routing rule (table 220)
+install -d -m 755 $(dirname "$NETWORKD_DROPIN")
+cat > $NETWORKD_DROPIN << 'X'
+$NETWORKD_CONF
+X
+systemctl try-restart systemd-networkd >/dev/null 2>&1 || true
 systemctl enable strongswan-starter >/dev/null 2>&1 || true$SSH_INSTALL
 /usr/sbin/ipsec restart
 sleep 6$SSH_WAIT
 /usr/sbin/ipsec status $CONN
-echo "Routing rule:     \$(ip rule show | grep suppress_prefixlength || echo MISSING)"
+echo "Routing rules:    \$(ip rule show | grep -q suppress_prefixlength && ip rule show | grep -q 'lookup 220' && echo ok || echo MISSING)"
 echo "Host IP now:      \$(curl -4 -s --max-time 8 https://api.ipify.org) (expected: $SRV_ID)"
 if command -v docker >/dev/null 2>&1; then
   echo "Container IP now: \$(timeout 90 docker run --rm curlimages/curl -s --max-time 8 https://api.ipify.org 2>/dev/null || echo 'check failed') (expected: $SRV_ID)"
@@ -892,7 +911,9 @@ client_status() {
     server="$server (via relay $right)"
   fi
   auto=$(systemctl is-enabled strongswan-starter 2>/dev/null) || true
-  if tunnel_up "$CLIENT_CONN"; then
+  if tunnel_up "$CLIENT_CONN" && ! vpn_rule_ok; then
+    state="${C_RED}up, but traffic bypasses it${C_RESET} (routing rule for table 220 missing; run: sudo swanlink up)"
+  elif tunnel_up "$CLIENT_CONN"; then
     state="${C_GREEN}up${C_RESET}"
   else
     state="${C_RED}down${C_RESET}"
@@ -904,18 +925,49 @@ client_status() {
   printf '%sPublic IP:%s %s\n' "$C_BOLD" "$C_RESET" "$(public_ip)"
 }
 
+vpn_rule_ok() { ip rule show | grep -q 'lookup 220'; }
+
+# Repair routing on clients provisioned before 1.4.2, or whose rule was
+# deleted: networkd drop-in, rule 220 in the up/down hook, and the rule itself
+# if the tunnel is up.
+client_fix_routing() {
+  local updown="/etc/ipsec.d/$CLIENT_CONN-updown.sh" tmp
+  if [ "$(cat "$NETWORKD_DROPIN" 2>/dev/null)" != "$NETWORKD_CONF" ]; then
+    install -d -m 755 "$(dirname "$NETWORKD_DROPIN")"
+    printf '%s\n' "$NETWORKD_CONF" > "$NETWORKD_DROPIN"
+    systemctl try-restart systemd-networkd >/dev/null 2>&1 || true
+    info "systemd-networkd will no longer delete the VPN routing rule ($NETWORKD_DROPIN)"
+  fi
+  if [ -f "$updown" ] && ! grep -q 'lookup 220' "$updown"; then
+    tmp=$(mktemp)
+    awk -v rule="    $VPN_RULE_UP" '{ print } /^[ \t]*up-client\)/ { print rule }' "$updown" > "$tmp"
+    cat "$tmp" > "$updown"
+    rm -f "$tmp"
+  fi
+  if tunnel_up "$CLIENT_CONN"; then
+    ip rule show | grep -q suppress_prefixlength \
+      || ip rule add lookup main suppress_prefixlength 0 priority 200
+    if ! vpn_rule_ok; then
+      ip rule add lookup 220 priority 220
+      ok "Restored the routing rule for table 220; traffic goes through the tunnel again."
+    fi
+  fi
+}
+
 cmd_up() {
   need_root up
   require_client
   systemctl start strongswan-starter
   sleep 1
   if tunnel_up "$CLIENT_CONN"; then
+    client_fix_routing
     ok "Tunnel already up."
   else
     info "Bringing up tunnel '$CLIENT_CONN'"
     "$STRONGSWAN_IPSEC" up "$CLIENT_CONN" >/dev/null || true
     sleep 2
     tunnel_up "$CLIENT_CONN" || die "Tunnel failed to come up. See: journalctl -u strongswan-starter -n 50"
+    client_fix_routing
     ok "Tunnel up."
   fi
   hint "Public IP: $(public_ip)"
@@ -967,6 +1019,8 @@ cmd_remove() {
   tunnel_down "$CLIENT_CONN"
   systemctl disable --now strongswan-starter >/dev/null 2>&1 || true
   ip rule del lookup main suppress_prefixlength 0 priority 200 2>/dev/null || true
+  ip rule del lookup 220 priority 220 2>/dev/null || true
+  rm -f "$NETWORKD_DROPIN"
   ssh_helper_remove
 
   local c
@@ -1066,6 +1120,7 @@ cmd_via() {
     updown_set_ssh "$updown" 0
     ssh_helper_remove
   fi
+  client_fix_routing
   "$STRONGSWAN_IPSEC" restart >&2
   for _ in $(seq 1 15); do
     tunnel_up "$CLIENT_CONN" && break

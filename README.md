@@ -232,8 +232,10 @@ The command is a gzip+base64 encoded shell script that contains the client certi
 6. Installs an up/down hook that:
    - adds `ip rule … suppress_prefixlength 0`, so LAN and Docker bridge routes stay local and only the default route uses the VPN;
    - SNATs Docker traffic (`172.16.0.0/12`) to the VPN virtual IP, so containers also go through the tunnel;
-   - clamps TCP MSS to 1360 to avoid MTU black holes.
-7. Starts the tunnel and prints the host's public IP. If Docker is installed, it also prints a container's public IP.
+   - clamps TCP MSS to 1360 to avoid MTU black holes;
+   - adds strongSwan's `lookup 220` routing rule again if something removed it.
+7. Tells systemd-networkd not to delete routing rules and routes it didn't create (`/etc/systemd/networkd.conf.d/swanlink.conf`). Without this, a DHCP renew or `netplan apply` can leave the tunnel up while traffic bypasses it.
+8. Starts the tunnel and prints the host's public IP. If Docker is installed, it also prints a container's public IP.
 
 ## Requirements
 
