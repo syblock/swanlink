@@ -19,6 +19,7 @@ Set up an IKEv2 VPN server and connect other Linux servers to it, with one comma
 - **Server:** installs [hwdsl2/setup-ipsec-vpn](https://github.com/hwdsl2/setup-ipsec-vpn) (Libreswan, IKEv2 with certificates).
 - **Client:** `swanlink add <name>` prints one shell line. Paste it on any Debian or Ubuntu machine. It installs strongSwan, sets up the tunnel and sends **all** traffic through the VPN, Docker containers included. The command needs nothing else on the client: no files to copy, no `scp`.
 - **Manage:** list, show again or revoke clients. On a client, bring the tunnel up or down.
+- **Blocked networks:** if a client's network drops IKEv2, the server can offer more ways in: IKEv2 inside TCP or TLS, relays, or a reverse connection where the server dials the client. The client command then tests them all and uses the best one. See [Several ways to connect](#several-ways-to-connect).
 
 ## Quick start
 
@@ -69,6 +70,8 @@ Run `sudo swanlink` with no arguments for an interactive menu.
 | `swanlink list` | List clients |
 | `swanlink revoke <name> [-y]` | Revoke a client; it can no longer connect |
 | `swanlink delete <name> [-y]` | Delete a client certificate (does **not** revoke it) |
+| `swanlink serve [--tcp-port N] [--tls-port N] [--no-tcp\|--no-tls] [--sni NAME]` / `status` / `remove` | Also accept IKEv2 inside TCP (default 14501) and TLS (default 14502). See [Several ways to connect](#several-ways-to-connect) |
+| `swanlink reverse [list \| remove <name>]` | List or remove the reverse dialers set up with `add --reverse` |
 | `swanlink bridge-server [PORT]` / `status` / `remove` | Accept SSH-bridged clients on TCP `PORT` (default 14501), so the bridge machine only needs an ssh port forward. See [Connecting through an SSH bridge](#connecting-through-an-ssh-bridge) |
 
 Options for `add` and `show`:
@@ -78,6 +81,9 @@ Options for `add` and `show`:
 | `--server ADDR` | The server's identity and address. Default: the server's IKEv2 ID (its DNS name or public IP) |
 | `--via RELAY` | Connect through a relay at `RELAY` instead of straight to the server. See [Connecting through a relay](#connecting-through-a-relay) |
 | `--via-ssh` | Connect through an SSH bridge, for networks that block IKEv2 but allow SSH. See [Connecting through an SSH bridge](#connecting-through-an-ssh-bridge) |
+| `--relay RELAY` | Offer a relay as one more method for the client to test. Repeatable |
+| `--reverse HOST[:PORT]` | Offer the reverse method: the server dials the client at `HOST:PORT` (default port 14503) |
+| `--no-auto` | Print the plain direct command even when the server offers more methods |
 | `-o, --out FILE` | Also save the command to `FILE` (mode 600) |
 | `--raw` | Print only the command: no colors, no clipboard. Useful in scripts |
 | `--no-copy` | Do not copy to the clipboard |
@@ -91,7 +97,8 @@ Options for `add` and `show`:
 | `swanlink down` | Bring the tunnel down. Traffic goes out directly |
 | `swanlink enable` / `disable` | Turn reconnect on boot on or off (on by default) |
 | `swanlink remove [-y]` | Remove the tunnel and its keys from this machine |
-| `swanlink via [direct\|ssh\|ADDR]` | Show or change how the tunnel reaches the server: directly, through an SSH bridge, or through a relay at `ADDR`. Keeps the certificate, so you don't need a new command from the server |
+| `swanlink test` | Test every way this client knows to reach the server. Shows how many IKEv2 requests got an answer and the round-trip time |
+| `swanlink via [auto\|direct\|tcp\|tls\|reverse\|ssh\|ADDR]` | Show or change how the tunnel reaches the server. `auto` tests every method and uses the best one. Keeps the certificate, so you don't need a new command from the server |
 
 The client commands also work on machines set up by the older version of this script, where the connection is named `cgvpn`.
 
@@ -125,6 +132,62 @@ sudo ipsec up swanlink
 | `swanlink update` | Update swanlink to the latest version |
 | `swanlink uninstall [--vpn]` | Remove swanlink. `--vpn` also uninstalls the VPN server and **all** client certificates |
 | `swanlink menu` | Interactive menu |
+
+## Several ways to connect
+
+Some networks drop IKEv2 (UDP 500 and 4500), and some drop every connection out to the VPN server while still letting connections in. The server can offer more ways to reach it. All of them carry the same IKEv2 and IPsec packets, so the whole host and its Docker containers still go through the VPN.
+
+| Method | How it reaches the server | Set up on the server |
+|---|---|---|
+| `direct` | UDP 500/4500 to the server | always offered |
+| a relay address | UDP 500/4500 through a relay | `swanlink relay` on the relay box, then `add --relay ADDR` |
+| `tcp` | IKEv2 inside a TCP stream to port 14501 | `swanlink serve` |
+| `tls` | the same stream inside TLS, so it looks like HTTPS, port 14502 | `swanlink serve` |
+| `reverse` | the server dials the client on TCP, by default port 14503 | `add <name> --reverse CLIENT_IP[:PORT]` |
+| `ssh` | through an SSH bridge | `add --via-ssh`, see [below](#connecting-through-an-ssh-bridge) |
+
+When the server offers more than `direct`, the client command still is one line to paste, and it also:
+
+1. installs swanlink itself on the client, the same version as the server (no download needed);
+2. writes the methods to `/etc/swanlink/client.env`;
+3. sends a few IKEv2 requests through every method and picks the one with the most answers, then the lowest round-trip time;
+4. connects that way and prints the public IP, as usual.
+
+Example: a client in a network that only allows connections in.
+
+```bash
+# on the VPN server
+sudo swanlink serve                                  # optional: tcp + tls
+sudo swanlink add box1 --reverse 203.0.113.50:8080   # dial box1 on TCP 8080
+```
+
+Paste the printed line on `box1`. It prints something like:
+
+```text
+==> Testing each way to reach 198.51.100.10
+  METHOD             REPLIES  RTT      NOTE
+  direct             0/4      -
+  tcp                0/4      -        connect 112ms
+  tls                0/4      -        handshake timed out
+  reverse            4/4      104ms
+ ✓  Best: reverse
+```
+
+Later, on the client:
+
+```bash
+sudo swanlink test          # test again
+sudo swanlink via auto      # switch to the best method now
+sudo swanlink via tls       # or pick one yourself
+```
+
+Things to know:
+
+- `serve` uses a self-signed TLS certificate. Clients don't check it: the IKEv2 certificate inside already proves the server's identity. `--sni NAME` sets the name clients send in the TLS handshake. `serve` opens its ports in ufw if ufw is active, and replaces `bridge-server`, since it accepts the same streams on its TCP port.
+- For `reverse`, the client listens on the port and opens it in ufw for the server's IP only. The server proves itself with a per-client token from the command. Pick a port the client's network lets in; in some data centers only a few ports, such as 8080, are open. Each client keeps a fixed UDP port on the server (`127.0.0.2`), so restarting its dialer (`swanlink-reverse@NAME`) doesn't break the tunnel.
+- `tcp`, `tls`, `reverse` and `ssh` run IPsec over TCP, so they are slower than UDP on lossy links. `auto` prefers UDP when both work about equally well.
+- The server's methods are read when the command is made. After `serve` or a new relay, run `swanlink show <name>` and paste the new command on the client.
+- Clients set up before 1.5.0 can use `swanlink via tcp` or `via tls` with the default ports after installing swanlink.
 
 ## Connecting through a relay
 
@@ -257,6 +320,7 @@ The command is a gzip+base64 encoded shell script that contains the client certi
 | Client tunnel doesn't come up | `sudo journalctl -u strongswan-starter -n 50` on the client and `sudo journalctl -u ipsec -n 50` on the server. Make sure UDP 500 and 4500 are open on the server and its cloud firewall |
 | Host IP is right but containers aren't | `sudo iptables -t nat -L POSTROUTING -n \| grep swanlink`. The SNAT rule must be there |
 | Some sites hang (large pages, TLS) | MTU problem. Check that the `TCPMSS` rules exist in `iptables -t mangle -L -n` |
+| `tcp`/`tls`/`reverse` client stays down | `swanlink status` on the client shows whether the stream is connected. On the server: `journalctl -u swanlink-serve` or `journalctl -u swanlink-reverse@NAME`. Run `swanlink test` to see which methods answer |
 | `--via-ssh` client stays down | On the client: `swanlink status` shows the bridge state, and `journalctl -u swanlink-sshudp -n 20` should show "stream connected". If it doesn't, check the `swanlink bridge` output on your PC |
 | Lost SSH to the client after connecting | Your SSH source is now routed through the VPN. Connect through the VPN server's IP, or add a route for your admin IP through the original gateway |
 

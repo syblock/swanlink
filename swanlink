@@ -13,7 +13,7 @@
 
 set -Eeuo pipefail
 
-VERSION="1.4.2"
+VERSION="1.5.0"
 REPO="${SWANLINK_REPO:-syblock/swanlink}"
 BRANCH="${SWANLINK_BRANCH:-main}"
 RAW_URL="https://raw.githubusercontent.com/${REPO}/${BRANCH}"
@@ -46,6 +46,25 @@ SSH_NOSWAP_CONF='charon { plugins { stroke { allow_swap = no } } }'
 # Optional server end of the bridge (`swanlink bridge-server`): the bridge
 # machine only forwards TCP, and the VPN server turns it back into UDP.
 BRIDGE_SERVER_UNIT="/etc/systemd/system/swanlink-bridge-server.service"
+
+# More ways to reach the server, for networks that drop IKEv2 (UDP 500/4500).
+# All of them carry the same IKEv2 + ESP datagrams through the helper above.
+#   tcp/tls  `swanlink serve` on the server accepts streams (plain, or inside
+#            TLS so they look like HTTPS); the client dials them.
+#   reverse  the server dials the client (`add --reverse HOST[:PORT]`), for
+#            networks that only let connections in.
+SERVE_UNIT="/etc/systemd/system/swanlink-serve.service"
+SERVE_ENV="$STATE_DIR/serve.env"
+SERVE_CERT="$STATE_DIR/serve.crt"
+SERVE_KEY="$STATE_DIR/serve.key"
+SERVE_TCP_PORT=14501
+SERVE_TLS_PORT=14502
+REVERSE_DIR="$STATE_DIR/reverse"
+REVERSE_UNIT="/etc/systemd/system/swanlink-reverse@.service"
+REVERSE_PORT=14503
+# On clients: the server's address, ports and the current method
+CLIENT_ENV="$STATE_DIR/client.env"
+PROBE_UDP_PORT=14510   # temporary reverse listener used by `swanlink test`
 
 # strongSwan sends tunnel traffic through routing table 220 and adds the
 # "lookup 220" rule only once, when charon starts. systemd-networkd deletes
@@ -184,28 +203,48 @@ udptcp_py() {
   cat << 'PY'
 #!/usr/bin/env python3
 # swanlink UDP<->TCP shim. Carries IKEv2 and ESP-in-UDP datagrams over a TCP
-# stream, each prefixed with its 2-byte length, so they can ride an SSH
-# port forward.
+# stream (optionally inside TLS), each prefixed with its 2-byte length.
 #   client UDP_PORT TCP_PORT       VPN client: strongSwan sends to
 #                                  127.0.0.1:UDP_PORT, the stream goes to
 #                                  127.0.0.1:TCP_PORT (the ssh -R end)
+#   client UDP_PORT HOST:PORT [tls [SNI]]
+#                                  VPN client: the stream goes straight to
+#                                  the VPN server's `swanlink serve` port
+#   listen UDP_PORT TCP_PORT TOKEN VPN client, reverse: the VPN server dials
+#                                  in to TCP_PORT (`swanlink add --reverse`)
+#                                  and must send TOKEN first
 #   bridge TCP_PORT HOST UDP_PORT  bridge machine: accepts the stream on
 #                                  127.0.0.1:TCP_PORT, talks UDP to HOST
-#   server ADDR TCP_PORT SRC HOST UDP_PORT
+#   server ADDR TCP_PORT SRC HOST UDP_PORT [TLS_PORT CERT KEY]
 #                                  VPN server: accepts streams on
-#                                  ADDR:TCP_PORT, one UDP socket per stream
+#                                  ADDR:TCP_PORT (0 = off) and TLS streams on
+#                                  ADDR:TLS_PORT, one UDP socket per stream
 #                                  (bound to SRC), talks to HOST:UDP_PORT.
 #                                  HOST "auto" = this host's default-route IP
+#   dial HOST:PORT TOKEN SRC[:SPORT] DST UDP_PORT
+#                                  VPN server, reverse: connects to a client's
+#                                  `listen` port, sends TOKEN, talks UDP from
+#                                  SRC:SPORT to DST:UDP_PORT ("auto" as above)
+#   probe COUNT NAME:KIND:HOST:PORT[:SNI] ...
+#                                  sends COUNT IKE_SA_INIT requests through
+#                                  each path (KIND udp, tcp, tls, or local:
+#                                  a helper on 127.0.0.1) and
+#                                  prints replies and round-trip times
 #
-# The bridge always talks to the server's UDP 4500, where IKE messages carry
-# a 4-byte zero "non-ESP marker". strongSwan sends its first messages from
-# port 500 without one, so the client side adds the marker to those and
-# strips it from the replies. After NAT detection strongSwan moves to port
-# 4500 and adds the marker itself.
+# Streams always end at the server's UDP 4500, where IKE messages carry a
+# 4-byte zero "non-ESP marker". strongSwan sends its first messages from port
+# 500 without one, so the client side adds the marker to those and strips it
+# from the replies. After NAT detection strongSwan moves to port 4500 and adds
+# the marker itself.
+import hmac
+import os
 import select
 import socket
+import ssl
 import struct
+import subprocess
 import sys
+import threading
 import time
 
 
@@ -222,7 +261,92 @@ def tcp_setup(s):
     s.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
 
 
-def run(udp, peer, learn_peer, connect_to=None, listener=None):
+def main_table_ip():
+    # Source address of the main table's default route. Sockets bound to it
+    # bypass the VPN: strongSwan's policy only covers the virtual IP, so a
+    # stream to the server never loops back into the tunnel it carries.
+    try:
+        out = subprocess.run(["ip", "-4", "-o", "route", "show", "table",
+                              "main", "default"], capture_output=True,
+                             text=True, timeout=3).stdout.split()
+        if "src" in out:
+            return out[out.index("src") + 1]
+        dev = out[out.index("dev") + 1]
+        out = subprocess.run(["ip", "-4", "-o", "addr", "show", "dev", dev],
+                             capture_output=True, text=True,
+                             timeout=3).stdout.split()
+        return out[out.index("inet") + 1].split("/")[0]
+    except (OSError, ValueError, IndexError, subprocess.SubprocessError):
+        return None
+
+
+def tls_client_ctx():
+    # No certificate check: the server proves who it is inside, with its
+    # IKEv2 certificate. TLS only makes the stream look like HTTPS.
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+    return ctx
+
+
+def stream_connect(host, port, tls=False, sni=None, timeout=8):
+    src = main_table_ip()
+    s = socket.create_connection((host, port), timeout=timeout,
+                                 source_address=(src, 0) if src else None)
+    if tls:
+        s = tls_client_ctx().wrap_socket(s, server_hostname=sni or None)
+    return s
+
+
+def recv_all(s):
+    # One recv, plus whatever TLS already decrypted and holds in its buffer
+    # (select() can't see that). Returns None when TLS read only a control
+    # record (e.g. a session ticket) and no data: not the same as b"" (closed).
+    if not isinstance(s, ssl.SSLSocket):
+        return s.recv(65536)
+    timeout = s.gettimeout()
+    s.setblocking(False)
+    try:
+        chunk = s.recv(65536)
+        while chunk and s.pending():
+            chunk += s.recv(65536)
+    except (ssl.SSLWantReadError, ssl.SSLWantWriteError, BlockingIOError):
+        chunk = None
+    finally:
+        s.settimeout(timeout)
+    return chunk
+
+
+def frames(buf):
+    pkts = []
+    while len(buf) >= 2:
+        size = struct.unpack("!H", buf[:2])[0]
+        if len(buf) < 2 + size:
+            break
+        pkts.append(buf[2:2 + size])
+        buf = buf[2 + size:]
+    return pkts, buf
+
+
+def check_token(s, token):
+    # The first line on a reverse stream must be the client's token, so a
+    # stranger connecting to the port can't take over the tunnel.
+    want = token.encode() + b"\n"
+    got = b""
+    s.settimeout(5)
+    try:
+        while len(got) < len(want):
+            chunk = s.recv(len(want) - len(got))
+            if not chunk:
+                break
+            got += chunk
+    except OSError:
+        pass
+    return hmac.compare_digest(got, want)
+
+
+def run(udp, peer, learn_peer, connect_to=None, listener=None, tls=False,
+        sni=None, token=None):
     # One UDP socket for the whole run, so the VPN server always sees the
     # same source port, even when the TCP stream reconnects.
     tcp = None
@@ -231,11 +355,13 @@ def run(udp, peer, learn_peer, connect_to=None, listener=None):
     while True:
         if tcp is None and connect_to and time.monotonic() >= retry_at:
             try:
-                tcp = socket.create_connection(connect_to, timeout=5)
+                tcp = stream_connect(connect_to[0], connect_to[1], tls, sni)
                 tcp_setup(tcp)
+                if token:
+                    tcp.sendall(token.encode() + b"\n")
                 buf = b""
                 log("stream connected")
-            except OSError:
+            except (OSError, ssl.SSLError):
                 tcp = None
                 retry_at = time.monotonic() + 2
 
@@ -247,7 +373,11 @@ def run(udp, peer, learn_peer, connect_to=None, listener=None):
         ready = select.select(watch, [], [], 1)[0]
 
         if listener is not None and listener in ready:
-            new, _ = listener.accept()
+            new, addr = listener.accept()
+            if token and not check_token(new, token):
+                new.close()
+                log("rejected stream from %s:%d (bad token)" % addr)
+                continue
             tcp_setup(new)
             if tcp is not None:
                 tcp.close()
@@ -277,21 +407,19 @@ def run(udp, peer, learn_peer, connect_to=None, listener=None):
 
         if tcp is not None and tcp in ready:
             try:
-                chunk = tcp.recv(65536)
+                chunk = recv_all(tcp)
             except OSError:
                 chunk = b""
+            if chunk is None:
+                continue
             if not chunk:
                 tcp.close()
                 tcp = None
                 log("stream lost")
                 retry_at = time.monotonic() + 1
                 continue
-            buf += chunk
-            while len(buf) >= 2:
-                size = struct.unpack("!H", buf[:2])[0]
-                if len(buf) < 2 + size:
-                    break
-                pkt, buf = buf[2:2 + size], buf[2 + size:]
+            pkts, buf = frames(buf + chunk)
+            for pkt in pkts:
                 if learn_peer and peer is not None and peer[1] == 500:
                     if pkt[:4] != NON_ESP:
                         continue  # ESP or keepalive; not for port 500
@@ -311,74 +439,236 @@ def default_ip():
     return ip
 
 
-def serve(listen, src_addr, dst):
-    # Every stream gets its own UDP socket, so the VPN server sees each
-    # client on its own source port.
-    lst = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    lst.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    lst.bind(listen)
-    lst.listen(16)
-    log("listening on %s:%d, forwarding to %s:%d" % (listen + dst))
-    streams = {}  # tcp socket -> [udp socket, buffer, peer]
-    udps = {}     # udp socket -> tcp socket
-
-    def close(t):
-        u = streams.pop(t)[0]
-        udps.pop(u, None)
-        u.close()
-        t.close()
-
-    while True:
-        ready = select.select([lst] + list(streams) + list(udps), [], [])[0]
-        for s in ready:
-            if s is lst:
+def serve_stream(t, addr, src_addr, dst, ctx):
+    # One thread per stream, with its own UDP socket, so the VPN server sees
+    # each client on its own source port.
+    name = "%s:%d" % addr
+    u = None
+    try:
+        if ctx is not None:
+            t.settimeout(15)
+            t = ctx.wrap_socket(t, server_side=True)
+        tcp_setup(t)
+        t.settimeout(300)  # a dead peer that never sends RST
+        u = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        u.bind((src_addr, 0))
+        u.connect(dst)
+        log("stream from %s connected%s" % (name, " (tls)" if ctx else ""))
+        buf = b""
+        while True:
+            ready = select.select([t, u], [], [], 300)[0]
+            if not ready:
+                break
+            if u in ready:
                 try:
-                    t, addr = lst.accept()
-                except OSError:
-                    continue
-                tcp_setup(t)
-                u = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-                u.bind((src_addr, 0))
-                u.connect(dst)
-                streams[t] = [u, b"", "%s:%d" % addr]
-                udps[u] = t
-                log("stream from %s connected" % streams[t][2])
-            elif s in udps:
-                t = udps[s]
-                try:
-                    data = s.recv(65535)
+                    data = u.recv(65535)
                     t.sendall(struct.pack("!H", len(data)) + data)
+                except ssl.SSLError:
+                    break
                 except OSError:
                     pass
-            elif s in streams:
-                entry = streams[s]
-                try:
-                    chunk = s.recv(65536)
-                except OSError:
-                    chunk = b""
-                if not chunk:
-                    log("stream from %s closed" % entry[2])
-                    close(s)
+            if t in ready:
+                chunk = recv_all(t)
+                if chunk is None:
                     continue
-                buf = entry[1] + chunk
-                while len(buf) >= 2:
-                    size = struct.unpack("!H", buf[:2])[0]
-                    if len(buf) < 2 + size:
-                        break
+                if not chunk:
+                    break
+                pkts, buf = frames(buf + chunk)
+                for pkt in pkts:
                     try:
-                        entry[0].send(buf[2:2 + size])
+                        u.send(pkt)
                     except OSError:
                         pass
-                    buf = buf[2 + size:]
-                entry[1] = buf
+    except (OSError, ssl.SSLError, ValueError):
+        pass
+    finally:
+        log("stream from %s closed" % name)
+        if u is not None:
+            u.close()
+        t.close()
+
+
+def accept_loop(lst, src_addr, dst, ctx):
+    while True:
+        try:
+            t, addr = lst.accept()
+        except OSError:
+            time.sleep(0.1)
+            continue
+        threading.Thread(target=serve_stream, args=(t, addr, src_addr, dst, ctx),
+                         daemon=True).start()
+
+
+def listen(addr, port):
+    lst = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    lst.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    lst.bind((addr, port))
+    lst.listen(64)
+    return lst
+
+
+def serve(addr, tcp_port, src_addr, dst, tls_port=0, cert=None, key=None):
+    loops = []
+    if tcp_port:
+        loops.append((listen(addr, tcp_port), None))
+        log("listening on %s:%d (tcp), forwarding to %s:%d" % ((addr, tcp_port) + dst))
+    if tls_port:
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx.load_cert_chain(cert, key)
+        ctx.num_tickets = 0  # nothing to resume; keeps the stream data-only
+        loops.append((listen(addr, tls_port), ctx))
+        log("listening on %s:%d (tls), forwarding to %s:%d" % ((addr, tls_port) + dst))
+    if not loops:
+        sys.exit("nothing to listen on")
+    threads = [threading.Thread(target=accept_loop, args=(lst, src_addr, dst, ctx),
+                                daemon=True) for lst, ctx in loops]
+    for th in threads:
+        th.start()
+    while all(th.is_alive() for th in threads):
+        time.sleep(5)
+
+
+def ike_sa_init():
+    # A minimal IKE_SA_INIT request (aes256-sha256-modp2048). Any reply,
+    # even NO_PROPOSAL_CHOSEN, proves an IKEv2 server answered.
+    spi = os.urandom(8)
+
+    def transform(last, ttype, tid, attr=b""):
+        body = struct.pack("!BBH", ttype, 0, tid) + attr
+        return struct.pack("!BBH", 0 if last else 3, 0, 4 + len(body)) + body
+
+    trs = (transform(0, 1, 12, struct.pack("!HH", 0x800e, 256))
+           + transform(0, 2, 5) + transform(0, 3, 12) + transform(1, 4, 14))
+    prop = struct.pack("!BBHBBBB", 0, 0, 8 + len(trs), 1, 1, 0, 4) + trs
+    sa = struct.pack("!BBH", 34, 0, 4 + len(prop)) + prop
+    ke = struct.pack("!BBHHH", 40, 0, 8 + 256, 14, 0) + os.urandom(256)
+    nonce = struct.pack("!BBH", 0, 0, 36) + os.urandom(32)
+    body = sa + ke + nonce
+    hdr = spi + b"\0" * 8 + struct.pack("!BBBBII", 33, 0x20, 34, 0x08, 0,
+                                        28 + len(body))
+    return spi, hdr + body
+
+
+def is_reply(spi, pkt):
+    return len(pkt) >= 28 and pkt[:8] == spi and pkt[19] & 0x20
+
+
+def probe_one(spec, count, results):
+    parts = spec.split(":")
+    name, kind, host, port = parts[0], parts[1], parts[2], int(parts[3])
+    sni = parts[4] if len(parts) > 4 else ""
+    res = {"name": name, "sent": 0, "recv": 0, "rtts": [], "note": ""}
+    results.append(res)
+    src = main_table_ip()
+    s = None
+    try:
+        if kind == "local":
+            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            s.bind(("127.0.0.1", 0))
+            s.connect(("127.0.0.1", port))
+        elif kind == "udp":
+            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            if src:
+                s.bind((src, 0))
+            s.connect((socket.gethostbyname(host), port))
+        else:
+            t0 = time.monotonic()
+            s = stream_connect(host, port, kind == "tls", sni, timeout=6)
+            tcp_setup(s)
+            res["note"] = "connect %dms" % ((time.monotonic() - t0) * 1000)
+        for _ in range(count):
+            spi, msg = ike_sa_init()
+            res["sent"] += 1
+            t0 = time.monotonic()
+            if kind == "udp":
+                s.send(msg)
+            elif kind == "local":
+                s.send(NON_ESP + msg)
+            else:
+                msg = NON_ESP + msg
+                s.sendall(struct.pack("!H", len(msg)) + msg)
+            buf = b""
+            while time.monotonic() - t0 < 3:
+                if not select.select([s], [], [], 3 - (time.monotonic() - t0))[0]:
+                    break
+                if kind == "udp":
+                    pkts = [s.recv(65535)]
+                elif kind == "local":
+                    pkts = [s.recv(65535)]
+                    pkts = [p[4:] for p in pkts if p[:4] == NON_ESP]
+                else:
+                    chunk = recv_all(s)
+                    if chunk is None:
+                        continue
+                    if not chunk:
+                        raise OSError("stream closed")
+                    pkts, buf = frames(buf + chunk)
+                    pkts = [p[4:] for p in pkts if p[:4] == NON_ESP]
+                if any(is_reply(spi, p) for p in pkts):
+                    res["recv"] += 1
+                    res["rtts"].append((time.monotonic() - t0) * 1000)
+                    break
+            time.sleep(0.2)
+    except (OSError, ssl.SSLError, ValueError) as e:
+        res["note"] = (res["note"] + "; " if res["note"] else "") + \
+            (str(e) or e.__class__.__name__)[:40]
+    finally:
+        if s is not None:
+            s.close()
+
+
+def probe(count, specs):
+    results = []
+    threads = [threading.Thread(target=probe_one, args=(sp, count, results),
+                                daemon=True) for sp in specs]
+    for th in threads:
+        th.start()
+    for th in threads:
+        th.join(count * 4 + 15)
+    for spec in specs:
+        name = spec.split(":")[0]
+        r = next((x for x in results if x["name"] == name), None)
+        if r is None:
+            print("%s 0 0 - timeout" % name)
+            continue
+        rtts = sorted(r["rtts"])
+        med = "%d" % rtts[len(rtts) // 2] if rtts else "-"
+        print("%s %d %d %s %s" % (name, r["sent"], r["recv"], med,
+                                  r["note"].replace(" ", "_") or "-"))
+    sys.stdout.flush()
 
 
 def main():
     args = sys.argv[1:]
     udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    if len(args) == 3 and args[0] == "client":
+    if args[:1] == ["client"] and len(args) in (3, 4, 5):
         udp.bind(("127.0.0.1", int(args[1])))
-        run(udp, None, True, connect_to=("127.0.0.1", int(args[2])))
+        if args[2].isdigit():
+            target = ("127.0.0.1", int(args[2]))
+        else:
+            host, _, port = args[2].rpartition(":")
+            target = (host, int(port))
+        tls = len(args) > 3 and args[3] == "tls"
+        sni = args[4] if len(args) > 4 else None
+        run(udp, None, True, connect_to=target, tls=tls, sni=sni)
+    elif len(args) == 4 and args[0] == "listen":
+        udp.bind(("127.0.0.1", int(args[1])))
+        listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        listener.bind(("0.0.0.0", int(args[2])))
+        listener.listen(4)
+        log("waiting for the VPN server on TCP %s" % args[2])
+        run(udp, None, True, listener=listener, token=args[3])
+    elif len(args) == 6 and args[0] == "dial":
+        host, _, port = args[1].rpartition(":")
+        dst = default_ip() if args[4] == "auto" else socket.gethostbyname(args[4])
+        # A fixed source port (SRC as ADDR:PORT) keeps the client at the same
+        # address for Libreswan when this process restarts
+        src, _, sport = args[3].partition(":")
+        udp.bind((src, int(sport or 0)))
+        log("dialing %s:%s, forwarding to %s:%s" % (host, port, dst, args[5]))
+        run(udp, (dst, int(args[5])), False, connect_to=(host, int(port)),
+            token=args[2])
     elif len(args) == 4 and args[0] == "bridge":
         server = (socket.gethostbyname(args[2]), int(args[3]))
         listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -387,13 +677,19 @@ def main():
         listener.listen(4)
         log("forwarding to %s:%d" % server)
         run(udp, server, False, listener=listener)
-    elif len(args) == 6 and args[0] == "server":
+    elif len(args) in (6, 9) and args[0] == "server":
         host = default_ip() if args[4] == "auto" else socket.gethostbyname(args[4])
-        serve((args[1], int(args[2])), args[3], (host, int(args[5])))
+        tls = (int(args[6]), args[7], args[8]) if len(args) == 9 else (0, None, None)
+        serve(args[1], int(args[2]), args[3], (host, int(args[5])), *tls)
+    elif len(args) >= 3 and args[0] == "probe":
+        probe(int(args[1]), args[2:])
     else:
-        sys.exit("usage: udptcp.py client UDP_PORT TCP_PORT"
+        sys.exit("usage: udptcp.py client UDP_PORT TCP_PORT|HOST:PORT [tls [SNI]]"
+                 " | listen UDP_PORT TCP_PORT TOKEN"
+                 " | dial HOST:PORT TOKEN SRC DST UDP_PORT"
                  " | bridge TCP_PORT HOST UDP_PORT"
-                 " | server ADDR TCP_PORT SRC HOST UDP_PORT")
+                 " | server ADDR TCP_PORT SRC HOST UDP_PORT [TLS_PORT CERT KEY]"
+                 " | probe COUNT NAME:KIND:HOST:PORT[:SNI] ...")
 
 
 if __name__ == "__main__":
@@ -422,14 +718,21 @@ X
 }
 ssh_updown_down() { printf '    ip route del default table 220 2>/dev/null'; }
 
+# ssh_unit [HELPER_ARGS]: without arguments, the SSH bridge unit. With them,
+# the helper runs with HELPER_ARGS and reads ${SL_*} from the client env file.
 ssh_unit() {
+  local args="client $SSH_UDP_PORT $SSH_TCP_PORT" env=""
+  if [ $# -gt 0 ]; then
+    args=$*
+    env=$'\n'"EnvironmentFile=$CLIENT_ENV"
+  fi
   cat << EOF
 [Unit]
 Description=swanlink SSH bridge helper (IKEv2 over TCP)
 After=network.target
 
-[Service]
-ExecStart=/usr/bin/python3 $SSH_HELPER client $SSH_UDP_PORT $SSH_TCP_PORT
+[Service]$env
+ExecStart=/usr/bin/python3 $SSH_HELPER $args
 Restart=always
 RestartSec=2
 
@@ -438,19 +741,23 @@ WantedBy=multi-user.target
 EOF
 }
 
-# build_payload <connect_to> <srv_id> <ca_cert> <client_cert> <client_key> [via_ssh]
+# build_payload <connect_to> <srv_id> <ca_cert> <client_cert> <client_key> [via_ssh] [auto_env]
 # connect_to is where the client sends packets (the server, or a relay);
 # srv_id is the identity in the server certificate and never changes.
 # via_ssh=1 makes the client reach the server through `swanlink bridge`
 # (connect_to is then ignored).
+# auto_env (client.env contents) installs swanlink on the client too, and
+# lets it test every method listed there and pick the best (`via auto`).
 # Everything is expanded here on the server, except \$-escaped parts which
 # are evaluated on the client.
 build_payload() {
-  local RIGHT=$1 SRV_ID=$2 CA_CERT=$3 CLIENT_CERT=$4 CLIENT_KEY=$5 VIA_SSH=${6:-0}
-  # SSH bridge additions. Each one is appended to the end of an existing line,
-  # so the default payload stays byte-for-byte what it was. Their values are
-  # not re-expanded inside the heredoc: they reach the client as written.
+  local RIGHT=$1 SRV_ID=$2 CA_CERT=$3 CLIENT_CERT=$4 CLIENT_KEY=$5 VIA_SSH=${6:-0} AUTO_ENV=${7:-}
+  # SSH bridge and auto additions. Each one is appended to the end of an
+  # existing line, so the default payload stays byte-for-byte what it was.
+  # Their values are not re-expanded inside the heredoc: they reach the
+  # client as written.
   local SSH_CONN="" SSH_UP="" SSH_DOWN="" SSH_INSTALL="" SSH_WAIT="" SSH_HINT="" helper_b64
+  local AUTO_INSTALL="" eof
   if [ "$VIA_SSH" = 1 ]; then
     RIGHT=127.0.0.1
     helper_b64=$(udptcp_py | gzip -9 | base64 -w0)
@@ -480,6 +787,35 @@ echo
 echo "This client reaches the VPN server through an SSH bridge. If the tunnel is"
 echo "down, run this on a machine that can reach $SRV_ID and can SSH here:"
 echo "  swanlink bridge <user>@<this-host> $SRV_ID"
+X
+)
+  fi
+  if [ -n "$AUTO_ENV" ]; then
+    # Split so this line never ends the heredoc it is copied into
+    eof="SWANLINK""_EOF"
+    AUTO_INSTALL=$(cat << X
+
+# swanlink itself (same version as the server), and the ways to reach the server
+command -v python3 >/dev/null || apt-get install -y -qq python3 >/dev/null
+install -d -m 755 $STATE_DIR
+umask 077
+cat > $CLIENT_ENV << 'E'
+$AUTO_ENV
+E
+umask 022
+cat > /usr/local/bin/swanlink << '$eof'
+$(cat "$(self_path)")
+$eof
+chmod 755 /usr/local/bin/swanlink
+echo "Testing how this machine can reach the VPN server..."
+/usr/local/bin/swanlink via auto --no-restart || echo "WARNING: no method answered; keeping the direct connection"
+X
+)
+    SSH_WAIT=$(printf '\n%s' "for i in \$(seq 1 15); do $STRONGSWAN_IPSEC status $CONN 2>/dev/null | grep -q INSTALLED && break; sleep 2; done")
+    SSH_HINT=$(cat << 'X'
+
+echo "Test the ways to reach the server:  swanlink test"
+echo "Switch:  swanlink via auto | direct | tcp | tls | reverse | <relay>"
 X
 )
   fi
@@ -567,7 +903,7 @@ cat > $NETWORKD_DROPIN << 'X'
 $NETWORKD_CONF
 X
 systemctl try-restart systemd-networkd >/dev/null 2>&1 || true
-systemctl enable strongswan-starter >/dev/null 2>&1 || true$SSH_INSTALL
+systemctl enable strongswan-starter >/dev/null 2>&1 || true$SSH_INSTALL$AUTO_INSTALL
 /usr/sbin/ipsec restart
 sleep 6$SSH_WAIT
 /usr/sbin/ipsec status $CONN
@@ -583,9 +919,9 @@ echo "Without swanlink:    sudo ipsec down $CONN   /   sudo ipsec up $CONN"$SSH_
 SCRIPT
 }
 
-# make_client_command <name> <connect_to> <srv_id> <use_sudo> [via_ssh]
+# make_client_command <name> <connect_to> <srv_id> <use_sudo> [via_ssh] [auto_env]
 make_client_command() {
-  local name=$1 connect_to=$2 srv_id=$3 use_sudo=$4 via_ssh=${5:-0}
+  local name=$1 connect_to=$2 srv_id=$3 use_sudo=$4 via_ssh=${5:-0} auto=${6:-}
   local pass ca cert key payload runner
   mk_tmp
   pass=$(openssl rand -hex 16)
@@ -602,7 +938,7 @@ make_client_command() {
     die "Failed to export certificates for '$name'"
   fi
 
-  payload=$(build_payload "$connect_to" "$srv_id" "$ca" "$cert" "$key" "$via_ssh")
+  payload=$(build_payload "$connect_to" "$srv_id" "$ca" "$cert" "$key" "$via_ssh" "$auto")
   runner="bash"
   [ "$use_sudo" = 1 ] && runner="sudo bash"
   printf 'echo %s | base64 -d | gunzip | %s\n' \
@@ -686,14 +1022,20 @@ cmd_setup() {
   hint "  sudo swanlink add <client-name>"
 }
 
-# Parses options shared by add/show. Sets: OPT_SERVER OPT_VIA OPT_VIA_SSH OPT_OUT OPT_RAW OPT_COPY OPT_SUDO ARG_NAME
+# Parses options shared by add/show. Sets: OPT_SERVER OPT_VIA OPT_VIA_SSH OPT_RELAYS
+# OPT_REVERSE OPT_AUTO OPT_OUT OPT_RAW OPT_COPY OPT_SUDO ARG_NAME
 parse_client_opts() {
   OPT_SERVER="" OPT_VIA="" OPT_VIA_SSH=0 OPT_OUT="" OPT_RAW=0 OPT_COPY=1 OPT_SUDO=1 ARG_NAME=""
+  OPT_RELAYS="" OPT_REVERSE="" OPT_AUTO=1
   while [ $# -gt 0 ]; do
     case $1 in
       --server)  OPT_SERVER=${2:?--server needs a value}; shift ;;
       --via)     OPT_VIA=${2:?--via needs a relay address}; shift ;;
       --via-ssh) OPT_VIA_SSH=1 ;;
+      --relay)   [[ ${2:-} =~ ^[A-Za-z0-9.-]+$ ]] || die "--relay needs an address"
+                 OPT_RELAYS="$OPT_RELAYS $2"; shift ;;
+      --reverse) OPT_REVERSE=${2:?--reverse needs HOST[:PORT]}; shift ;;
+      --no-auto) OPT_AUTO=0 ;;
       -o|--out)  OPT_OUT=${2:?--out needs a file}; shift ;;
       --raw)     OPT_RAW=1; OPT_COPY=0 ;;
       --no-copy) OPT_COPY=0 ;;
@@ -709,18 +1051,37 @@ parse_client_opts() {
   if [ -n "$OPT_VIA" ] && [ "$OPT_VIA_SSH" = 1 ]; then
     die "--via and --via-ssh can't be combined. Run 'swanlink bridge' on the relay box instead."
   fi
+  if { [ -n "$OPT_VIA" ] || [ "$OPT_VIA_SSH" = 1 ]; } && { [ -n "$OPT_RELAYS" ] || [ -n "$OPT_REVERSE" ]; }; then
+    die "--via/--via-ssh fix one method; --relay/--reverse add methods to test. Pick one style."
+  fi
+}
+
+# methods_of ENV: the method names an auto env offers, for messages
+methods_of() {
+  local m="direct" r
+  # shellcheck disable=SC1003
+  for r in $(printf '%s\n' "$1" | grep -oP '^SL_RELAYS=\K.*' | tr -d '\\'); do m="$m, $r"; done
+  printf '%s\n' "$1" | grep -q '^SL_TCP_PORT=' && m="$m, tcp"
+  printf '%s\n' "$1" | grep -q '^SL_TLS_PORT=' && m="$m, tls"
+  printf '%s\n' "$1" | grep -q '^SL_REVERSE_PORT=' && m="$m, reverse"
+  printf '%s' "$m"
 }
 
 emit_client_command() {
-  local name=$1 srv target cmd how
+  local name=$1 srv target cmd how env=""
   srv=${OPT_SERVER:-$(server_id)}
   target=$srv
   if [ "${OPT_VIA_SSH:-0}" = 1 ]; then
     target="SSH bridge to $srv"
     cmd=$(make_client_command "$name" 127.0.0.1 "$srv" "$OPT_SUDO" 1)
+  elif [ -n "$OPT_VIA" ]; then
+    target="$OPT_VIA, relay to $srv"
+    cmd=$(make_client_command "$name" "$OPT_VIA" "$srv" "$OPT_SUDO")
   else
-    [ -n "$OPT_VIA" ] && target="$OPT_VIA, relay to $srv"
-    cmd=$(make_client_command "$name" "${OPT_VIA:-$srv}" "$srv" "$OPT_SUDO")
+    [ -n "$OPT_REVERSE" ] && reverse_setup "$name" "$OPT_REVERSE"
+    env=$(auto_env "$name" "$srv")
+    [ -n "$env" ] && target="$srv, best of: $(methods_of "$env")"
+    cmd=$(make_client_command "$name" "$srv" "$srv" "$OPT_SUDO" 0 "$env")
   fi
 
   if [ -n "$OPT_OUT" ]; then
@@ -817,6 +1178,7 @@ cmd_revoke() {
   client_exists "$name" || die "No client named '$name'."
   [ $yes = 1 ] || confirm "Revoke client '$name'? It will no longer be able to connect." || die "Aborted."
   "$(ikev2_bin)" --revokeclient "$name" -y
+  reverse_remove "$name"
   install -d -m 700 "$STATE_DIR"
   is_revoked "$name" || echo "$name" >> "$REVOKED_FILE"
   ok "Client '$name' revoked."
@@ -840,6 +1202,7 @@ cmd_delete() {
   warn "Deleting does not revoke: copies of the cert keep working until it expires."
   [ $yes = 1 ] || confirm "Delete client '$name'?" || die "Aborted."
   "$(ikev2_bin)" --deleteclient "$name" -y
+  reverse_remove "$name"
   ok "Client '$name' deleted."
 }
 
@@ -854,6 +1217,15 @@ server_status() {
     printf '%sService:%s   %-8s %s (TCP %s)\n' "$C_BOLD" "$C_RESET" "bridge" \
       "$(systemctl is-active swanlink-bridge-server 2>/dev/null || true)" \
       "$(grep -oP 'server 0\.0\.0\.0 \K[0-9]+' "$BRIDGE_SERVER_UNIT" || echo '?')"
+  fi
+  if [ -f "$SERVE_ENV" ]; then
+    printf '%sService:%s   %-8s %s (%s)\n' "$C_BOLD" "$C_RESET" "serve" \
+      "$(systemctl is-active swanlink-serve 2>/dev/null || true)" \
+      "$(grep -oP '^SERVE_TCP=\K[1-9][0-9]*' "$SERVE_ENV" | sed 's/^/TCP /')$(grep -oP '^SERVE_TLS=\K[1-9][0-9]*' "$SERVE_ENV" | sed 's/^/ TLS /')"
+  fi
+  if compgen -G "$REVERSE_DIR/*.env" >/dev/null; then
+    printf '%sReverse dialers:%s\n' "$C_BOLD" "$C_RESET"
+    reverse_list
   fi
   echo
   printf '%sConnected clients:%s\n' "$C_BOLD" "$C_RESET"
@@ -901,15 +1273,43 @@ ssh_bridge_state() {
   fi
 }
 
+# State of the helper stream for tcp, tls and reverse clients
+stream_state() {
+  local filter
+  if ! systemctl is-active swanlink-sshudp >/dev/null 2>&1; then
+    echo "helper not running; see: journalctl -u swanlink-sshudp"
+    return 0
+  fi
+  case $1 in
+    tcp)     filter="( dport = :$SL_TCP_PORT )" ;;
+    tls)     filter="( dport = :$SL_TLS_PORT )" ;;
+    reverse) filter="( sport = :$SL_REVERSE_PORT )" ;;
+  esac
+  if ss -Htn state established "$filter" 2>/dev/null | grep -q .; then
+    echo "connected"
+  elif [ "$1" = reverse ]; then
+    echo "waiting for the server to dial in"
+  else
+    echo "connecting"
+  fi
+}
+
 client_status() {
   local server right state auto
+  client_env_load
   right=$(grep -m1 -oP '^\s*right=\K\S+' /etc/ipsec.conf || echo "?")
   server=$(grep -m1 -oP '^\s*rightid=\K\S+' /etc/ipsec.conf || echo "$right")
-  if [ "$right" = 127.0.0.1 ]; then
-    server="$server (via SSH bridge: $(ssh_bridge_state))"
-  elif [ "$right" != "$server" ]; then
-    server="$server (via relay $right)"
-  fi
+  case $SL_MODE in
+    tcp)     server="$server (over TCP port $SL_TCP_PORT: $(stream_state tcp))" ;;
+    tls)     server="$server (over TLS port $SL_TLS_PORT: $(stream_state tls))" ;;
+    reverse) server="$server (reverse, server dials TCP $SL_REVERSE_PORT: $(stream_state reverse))" ;;
+    *)
+      if [ "$right" = 127.0.0.1 ]; then
+        server="$server (via SSH bridge: $(ssh_bridge_state))"
+      elif [ "$right" != "$server" ]; then
+        server="$server (via relay $right)"
+      fi ;;
+  esac
   auto=$(systemctl is-enabled strongswan-starter 2>/dev/null) || true
   if tunnel_up "$CLIENT_CONN" && ! vpn_rule_ok; then
     state="${C_RED}up, but traffic bypasses it${C_RESET} (routing rule for table 220 missing; run: sudo swanlink up)"
@@ -1022,6 +1422,9 @@ cmd_remove() {
   ip rule del lookup 220 priority 220 2>/dev/null || true
   rm -f "$NETWORKD_DROPIN"
   ssh_helper_remove
+  client_env_load
+  reverse_fw off
+  rm -f "$CLIENT_ENV"
 
   local c
   for c in "$CONN" "${LEGACY_CONNS[@]}"; do
@@ -1035,13 +1438,14 @@ cmd_remove() {
   hint "strongSwan packages are still installed: apt-get remove strongswan strongswan-starter"
 }
 
+# ssh_helper_install [HELPER_ARGS]: see ssh_unit
 ssh_helper_install() {
   command -v python3 >/dev/null 2>&1 \
     || DEBIAN_FRONTEND=noninteractive apt-get install -y -qq python3 >/dev/null
   install -d -m 755 "$STATE_DIR"
   udptcp_py > "$SSH_HELPER"
   chmod 755 "$SSH_HELPER"
-  ssh_unit > "$SSH_UNIT"
+  ssh_unit "$@" > "$SSH_UNIT"
   echo "$SSH_NOSWAP_CONF" > "$SSH_NOSWAP"
   systemctl daemon-reload
   systemctl enable swanlink-sshudp >/dev/null 2>&1 || true
@@ -1086,41 +1490,206 @@ updown_set_ssh() {
   rm -f "$tmp"
 }
 
-cmd_via() {
-  local mode=${1:-} server right extra="" desc updown
-  case $mode in -h|--help) usage_via; return 0 ;; esac
-  [ $# -le 1 ] || die "Usage: swanlink via [direct|ssh|ADDRESS]"
-  need_root via
-  require_client
-  if [ -z "$mode" ]; then
-    client_status
-    return 0
+# Reads the client env file (written by an auto payload or by `via`). Older
+# clients have none: the server then comes from rightid= and the method from
+# right=.
+client_env_load() {
+  SL_SERVER="" SL_TCP_PORT="" SL_TLS_PORT="" SL_SNI="" SL_RELAYS=""
+  SL_REVERSE_PORT="" SL_REVERSE_TOKEN="" SL_MODE=""
+  # shellcheck disable=SC1090
+  if [ -f "$CLIENT_ENV" ]; then . "$CLIENT_ENV"; fi
+  [ -n "$SL_SERVER" ] || SL_SERVER=$(grep -m1 -oP '^\s*rightid=\K\S+' /etc/ipsec.conf 2>/dev/null || true)
+  if [ -z "$SL_MODE" ]; then
+    local right
+    right=$(grep -m1 -oP '^\s*right=\K\S+' /etc/ipsec.conf 2>/dev/null || true)
+    if [ "$right" = 127.0.0.1 ]; then SL_MODE=ssh
+    elif [ -z "$right" ] || [ "$right" = "$SL_SERVER" ]; then SL_MODE=direct
+    else SL_MODE=$right
+    fi
   fi
-  server=$(grep -m1 -oP '^\s*rightid=\K\S+' /etc/ipsec.conf) \
-    || die "No rightid= in /etc/ipsec.conf; re-run the command from 'swanlink add' instead."
+}
+
+# client_env_set KEY VALUE: store one setting in the client env file
+client_env_set() {
+  local key=$1 val=$2 tmp
+  install -d -m 755 "$STATE_DIR"
+  tmp=$(mktemp)
+  { grep -v "^$key=" "$CLIENT_ENV" 2>/dev/null || true; printf '%s=%q\n' "$key" "$val"; } > "$tmp"
+  install -m 600 "$tmp" "$CLIENT_ENV"
+  rm -f "$tmp"
+}
+
+# Helper arguments for the stream methods. ${SL_*} are expanded by systemd
+# from the client env file.
+# shellcheck disable=SC2016
+mode_helper_args() {
+  case $1 in
+    tcp)     printf 'client %s ${SL_SERVER}:${SL_TCP_PORT}' "$SSH_UDP_PORT" ;;
+    tls)     printf 'client %s ${SL_SERVER}:${SL_TLS_PORT} tls ${SL_SNI}' "$SSH_UDP_PORT" ;;
+    reverse) printf 'listen %s ${SL_REVERSE_PORT} ${SL_REVERSE_TOKEN}' "$SSH_UDP_PORT" ;;
+  esac
+}
+
+# Open (on) or close (off) the reverse port to the VPN server in ufw, if
+# ufw is active. Other firewalls are left to the user.
+reverse_fw() {
+  local ip
+  [ -n "$SL_REVERSE_PORT" ] || return 0
+  command -v ufw >/dev/null 2>&1 || return 0
+  ufw status 2>/dev/null | grep -q 'Status: active' || return 0
+  ip=$(resolve_ipv4 "$SL_SERVER")
+  [ -n "$ip" ] || return 0
+  if [ "$1" = on ]; then
+    ufw allow from "$ip" to any port "$SL_REVERSE_PORT" proto tcp comment swanlink-reverse >/dev/null 2>&1 \
+      || warn "Could not open TCP $SL_REVERSE_PORT for $ip in ufw."
+  else
+    ufw delete allow from "$ip" to any port "$SL_REVERSE_PORT" proto tcp >/dev/null 2>&1 || true
+  fi
+}
+
+# Probes every known method with IKE_SA_INIT requests.
+# Prints "NAME SENT RECV MEDIAN_MS NOTE" per method.
+client_probe() {
+  local count=$1 specs=() r helper rev_pid="" rev_port="" fw_opened=0
+  mk_tmp
+  helper="$TMP/udptcp.py"
+  udptcp_py > "$helper"
+  specs+=("direct:udp:$SL_SERVER:500")
+  for r in $SL_RELAYS; do
+    [ "$r" = "$SL_SERVER" ] || specs+=("$r:udp:$r:500")
+  done
+  # A relay set with `via ADDRESS` but missing from SL_RELAYS
+  case $SL_MODE in
+    direct|ssh|tcp|tls|reverse) ;;
+    *) [[ " $SL_RELAYS " == *" $SL_MODE "* ]] || specs+=("$SL_MODE:udp:$SL_MODE:500") ;;
+  esac
+  [ -n "$SL_TCP_PORT" ] && specs+=("tcp:tcp:$SL_SERVER:$SL_TCP_PORT")
+  [ -n "$SL_TLS_PORT" ] && specs+=("tls:tls:$SL_SERVER:$SL_TLS_PORT${SL_SNI:+:$SL_SNI}")
+  [ "$SL_MODE" = ssh ] && specs+=("ssh:local:127.0.0.1:$SSH_UDP_PORT")
+  if [ -n "$SL_REVERSE_PORT" ] && [ -n "$SL_REVERSE_TOKEN" ]; then
+    if [ "$SL_MODE" = reverse ] && systemctl is-active swanlink-sshudp >/dev/null 2>&1; then
+      rev_port=$SSH_UDP_PORT
+    else
+      # Listen for the server's dialer for the length of the test
+      rev_port=$PROBE_UDP_PORT
+      reverse_fw on
+      fw_opened=1
+      python3 "$helper" listen "$rev_port" "$SL_REVERSE_PORT" "$SL_REVERSE_TOKEN" 2>/dev/null &
+      rev_pid=$!
+    fi
+    for _ in $(seq 1 15); do
+      ss -Htn state established "( sport = :$SL_REVERSE_PORT )" 2>/dev/null | grep -q . && break
+      sleep 1
+    done
+    specs+=("reverse:local:127.0.0.1:$rev_port")
+  fi
+  python3 "$helper" probe "$count" "${specs[@]}" || true
+  if [ -n "$rev_pid" ]; then
+    kill "$rev_pid" 2>/dev/null || true
+    wait "$rev_pid" 2>/dev/null || true
+  fi
+  [ $fw_opened = 1 ] && [ "$SL_MODE" != reverse ] && reverse_fw off
+  return 0
+}
+
+probe_table() {
+  awk '
+    BEGIN { printf "  %-18s %-8s %-8s %s\n", "METHOD", "REPLIES", "RTT", "NOTE" }
+    {
+      rtt = ($4 == "-") ? "-" : $4 "ms"
+      note = ($5 == "-") ? "" : $5
+      gsub(/_/, " ", note)
+      printf "  %-18s %-8s %-8s %s\n", $1, $3 "/" $2, rtt, note
+    }'
+}
+
+# Picks the best method: most replies first (all-but-one counts as full),
+# then the lowest round-trip time. Stream methods pay a small penalty, since
+# TCP inside TCP slows down on lossy links.
+probe_pick() {
+  awk '
+    function weight(n) {
+      if (n == "tcp" || n == "reverse") return 1.2
+      if (n == "tls") return 1.25
+      if (n == "ssh") return 1.3
+      return 1
+    }
+    $3 > 0 && $4 != "-" {
+      tier = ($3 + 1 >= $2) ? 0 : 1
+      score = tier * 1000000 + $4 * weight($1)
+      if (best == "" || score < bs) { best = $1; bs = score }
+    }
+    END { print best }'
+}
+
+cmd_test() {
+  local out best
+  case ${1:-} in -h|--help) usage_test; return 0 ;; '') ;; *) die "Usage: swanlink test" ;; esac
+  need_root test
+  require_client
+  client_env_load
+  [ -n "$SL_SERVER" ] || die "No server address known (no rightid= in /etc/ipsec.conf)."
+  need_cmd python3
+  info "Testing each way to reach $SL_SERVER (5 IKEv2 requests each)"
+  out=$(client_probe 5)
+  printf '%s\n' "$out" | probe_table
+  best=$(printf '%s\n' "$out" | probe_pick)
+  echo
+  if [ -z "$best" ]; then
+    warn "No method got an answer from the server."
+    hint "Ask the server for more methods: swanlink serve, add --reverse, a relay"
+    return 1
+  fi
+  ok "Best: $best (now using: $SL_MODE)"
+  [ "$best" = "$SL_MODE" ] || hint "Switch:  sudo swanlink via $best   (or: swanlink via auto)"
+}
+
+# client_switch MODE RESTART: point the tunnel at MODE. With RESTART=0 only
+# the config changes (the auto payload restarts strongSwan itself).
+client_switch() {
+  local mode=$1 restart=$2 right extra="" desc updown args=""
   case $mode in
-    direct) right=$server; desc="directly to $server" ;;
-    ssh)    right=127.0.0.1; extra=$(ssh_conn_lines); desc="through an SSH bridge to $server" ;;
-    -*)     die "Unknown option for via: $mode" ;;
-    *)      right=$mode; desc="through $mode (relay) to $server" ;;
+    direct)  right=$SL_SERVER; desc="directly to $SL_SERVER" ;;
+    ssh)     right=127.0.0.1; desc="through an SSH bridge to $SL_SERVER" ;;
+    tcp)     right=127.0.0.1; SL_TCP_PORT=${SL_TCP_PORT:-$SERVE_TCP_PORT}
+             desc="over TCP to $SL_SERVER:$SL_TCP_PORT" ;;
+    tls)     right=127.0.0.1; SL_TLS_PORT=${SL_TLS_PORT:-$SERVE_TLS_PORT}
+             desc="over TLS to $SL_SERVER:$SL_TLS_PORT" ;;
+    reverse) right=127.0.0.1
+             [ -n "$SL_REVERSE_TOKEN" ] \
+               || die "This client has no reverse setup. On the server: swanlink show <name> --reverse <this-host>[:PORT]"
+             desc="with the server dialing in on TCP $SL_REVERSE_PORT" ;;
+    -*)      die "Unknown option for via: $mode" ;;
+    *)       right=$mode; desc="through $mode (relay) to $SL_SERVER" ;;
   esac
   [[ $right =~ ^[A-Za-z0-9.:-]+$ ]] || die "Invalid address: $right"
+  [ "$right" = 127.0.0.1 ] && extra=$(ssh_conn_lines)
+  case $mode in tcp|tls|reverse) args=$(mode_helper_args "$mode") ;; esac
   updown="/etc/ipsec.d/$CLIENT_CONN-updown.sh"
   [ -f "$updown" ] || die "Up/down hook $updown is missing; re-run the command from 'swanlink add'."
 
   info "Switching '$CLIENT_CONN' to connect $desc"
-  # Bring the tunnel down first, so the current hook cleans up its routes
-  tunnel_down "$CLIENT_CONN"
-  ip route flush table 220 2>/dev/null || true
+  if [ "$restart" = 1 ]; then
+    # Bring the tunnel down first, so the current hook cleans up its routes
+    tunnel_down "$CLIENT_CONN"
+    ip route flush table 220 2>/dev/null || true
+  fi
+  client_env_set SL_SERVER "$SL_SERVER"
+  [ -n "$SL_TCP_PORT" ] && client_env_set SL_TCP_PORT "$SL_TCP_PORT"
+  [ -n "$SL_TLS_PORT" ] && client_env_set SL_TLS_PORT "$SL_TLS_PORT"
+  client_env_set SL_MODE "$mode"
   client_set_peer "$right" "$extra"
-  if [ "$mode" = ssh ]; then
+  if [ "$right" = 127.0.0.1 ]; then
     updown_set_ssh "$updown" 1
-    ssh_helper_install
+    if [ -n "$args" ]; then ssh_helper_install "$args"; else ssh_helper_install; fi
   else
     updown_set_ssh "$updown" 0
     ssh_helper_remove
   fi
+  if [ "$mode" = reverse ]; then reverse_fw on; else reverse_fw off; fi
   client_fix_routing
+  [ "$restart" = 1 ] || return 0
+
   "$STRONGSWAN_IPSEC" restart >&2
   for _ in $(seq 1 15); do
     tunnel_up "$CLIENT_CONN" && break
@@ -1131,12 +1700,53 @@ cmd_via() {
     hint "Public IP: $(public_ip)"
   else
     warn "Config switched, but the tunnel isn't up yet."
-    if [ "$mode" = ssh ]; then
-      hint "Start the bridge on a machine that reaches $server and can SSH here:"
-      hint "  swanlink bridge <user>@<this-host> $server"
-    fi
+    case $mode in
+      ssh)
+        hint "Start the bridge on a machine that reaches $SL_SERVER and can SSH here:"
+        hint "  swanlink bridge <user>@<this-host> $SL_SERVER" ;;
+      reverse)
+        hint "The server must reach TCP $SL_REVERSE_PORT here: check firewalls on both ends." ;;
+    esac
+    hint "Test all methods: sudo swanlink test"
     hint "Logs: sudo journalctl -t charon -n 30"
   fi
+}
+
+cmd_via() {
+  local mode="" restart=1 out best
+  while [ $# -gt 0 ]; do
+    case $1 in
+      -h|--help) usage_via; return 0 ;;
+      --no-restart) restart=0 ;;
+      -*) die "Unknown option for via: $1" ;;
+      *) [ -z "$mode" ] || die "Usage: swanlink via [auto|direct|tcp|tls|reverse|ssh|ADDRESS]"; mode=$1 ;;
+    esac
+    shift
+  done
+  need_root via
+  require_client
+  if [ -z "$mode" ]; then
+    client_status
+    return 0
+  fi
+  client_env_load
+  [ -n "$SL_SERVER" ] \
+    || die "No rightid= in /etc/ipsec.conf; re-run the command from 'swanlink add' instead."
+  if [ "$mode" = auto ]; then
+    need_cmd python3
+    info "Testing each way to reach $SL_SERVER"
+    out=$(client_probe 4)
+    printf '%s\n' "$out" | probe_table >&2
+    best=$(printf '%s\n' "$out" | probe_pick)
+    [ -n "$best" ] || die "No method got an answer from the server; keeping '$SL_MODE'."
+    ok "Best: $best"
+    if [ "$best" = "$SL_MODE" ] && [ "$restart" = 1 ] && tunnel_up "$CLIENT_CONN"; then
+      ok "Already connected that way."
+      return 0
+    fi
+    mode=$best
+  fi
+  client_switch "$mode" "$restart"
 }
 
 # ---------------------------------------------------------------------------
@@ -1467,6 +2077,201 @@ EOF
 }
 
 # ---------------------------------------------------------------------------
+# More methods on the server: `serve` (tcp/tls listeners) and reverse dialers
+# ---------------------------------------------------------------------------
+
+cmd_serve() {
+  local tcp=$SERVE_TCP_PORT tls=$SERVE_TLS_PORT sni="" p tls_args=""
+  case ${1:-} in
+    -h|--help) usage_serve; return 0 ;;
+    status)
+      need_root serve
+      [ -f "$SERVE_UNIT" ] || die "Nothing served on this host. Run: sudo swanlink serve"
+      systemctl status --no-pager -n 10 swanlink-serve || true
+      return 0 ;;
+    remove)
+      need_root serve
+      [ -f "$SERVE_UNIT" ] || die "Nothing served on this host."
+      systemctl disable --now swanlink-serve >/dev/null 2>&1 || true
+      rm -f "$SERVE_UNIT" "$SERVE_ENV"
+      systemctl daemon-reload
+      ok "Stopped the tcp/tls listeners."
+      hint "Clients using them lose the tunnel; on each: sudo swanlink via auto"
+      return 0 ;;
+  esac
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --tcp-port) tcp=${2:?--tcp-port needs a value}; shift ;;
+      --tls-port) tls=${2:?--tls-port needs a value}; shift ;;
+      --no-tcp)   tcp=0 ;;
+      --no-tls)   tls=0 ;;
+      --sni)      sni=${2:?--sni needs a value}; shift ;;
+      *) die "Unknown option for serve: $1" ;;
+    esac
+    shift
+  done
+  [[ $tcp =~ ^[0-9]+$ ]] && [[ $tls =~ ^[0-9]+$ ]] || die "Ports must be numbers."
+  [ "$tcp" != 0 ] || [ "$tls" != 0 ] || die "Nothing to serve: both tcp and tls are off."
+  [ "$tcp" != "$tls" ] || die "TCP and TLS need different ports."
+  [[ $sni =~ ^[A-Za-z0-9.-]*$ ]] || die "Invalid --sni name: $sni"
+  need_root serve
+  is_server || die "Run serve on the VPN server."
+  need_cmd python3 openssl
+
+  install -d -m 700 "$STATE_DIR"
+  udptcp_py > "$SSH_HELPER"
+  chmod 755 "$SSH_HELPER"
+  if [ "$tls" != 0 ] && [ ! -s "$SERVE_CERT" ]; then
+    # Self-signed: clients don't check it; the IKEv2 certificate inside does
+    # the authentication. TLS only makes the stream look like HTTPS.
+    (umask 077; openssl req -x509 -newkey rsa:2048 -nodes -days 3650 \
+      -subj "/CN=${sni:-localhost}" -keyout "$SERVE_KEY" -out "$SERVE_CERT" >/dev/null 2>&1) \
+      || die "Could not create a TLS certificate with openssl."
+  fi
+  # serve speaks the same protocol as bridge-server on its TCP port
+  if [ -f "$BRIDGE_SERVER_UNIT" ]; then
+    info "Replacing bridge-server (serve accepts the same streams)"
+    systemctl disable --now swanlink-bridge-server >/dev/null 2>&1 || true
+    rm -f "$BRIDGE_SERVER_UNIT"
+  fi
+  [ "$tls" != 0 ] && tls_args=" $tls $SERVE_CERT $SERVE_KEY"
+  cat > "$SERVE_UNIT" << EOF
+[Unit]
+Description=swanlink serve (IKEv2 over TCP $tcp / TLS $tls -> UDP 4500)
+After=network-online.target ipsec.service
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/bin/python3 $SSH_HELPER server 0.0.0.0 $tcp 127.0.0.2 auto 4500$tls_args
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target
+EOF
+  printf 'SERVE_TCP=%s\nSERVE_TLS=%s\nSERVE_SNI=%s\n' "$tcp" "$tls" "$sni" > "$SERVE_ENV"
+  systemctl daemon-reload
+  systemctl enable swanlink-serve >/dev/null 2>&1 || true
+  systemctl restart swanlink-serve
+  sleep 1
+  systemctl is-active swanlink-serve >/dev/null 2>&1 \
+    || die "serve failed to start. See: journalctl -u swanlink-serve -n 20"
+  if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q 'Status: active'; then
+    for p in $tcp $tls; do
+      [ "$p" = 0 ] || ufw allow "$p/tcp" comment swanlink >/dev/null 2>&1 || true
+    done
+    info "Opened the port(s) in ufw."
+  fi
+  [ "$tcp" != 0 ] && ok "Listening for IKEv2 over TCP on port $tcp."
+  [ "$tls" != 0 ] && ok "Listening for IKEv2 over TLS on port $tls."
+  hint "Open the port(s) in your cloud firewall too."
+  hint "Commands from 'swanlink add/show <name>' now include these methods; the"
+  hint "client tests them all and picks the best (swanlink test, swanlink via auto)."
+}
+
+# reverse_setup NAME HOST[:PORT]: dial the client NAME at HOST:PORT
+reverse_setup() {
+  local name=$1 host=$2 port=$REVERSE_PORT f token sport
+  if [[ $2 == *:* ]]; then host=${2%:*}; port=${2##*:}; fi
+  [[ $host =~ ^[A-Za-z0-9.-]+$ ]] || die "Invalid --reverse host: $host"
+  [[ $port =~ ^[0-9]+$ ]] || die "Invalid --reverse port: $port"
+  need_cmd python3
+  f="$REVERSE_DIR/$name.env"
+  token=$(grep -oP '^REV_TOKEN=\K\S+' "$f" 2>/dev/null) || token=$(openssl rand -hex 16)
+  # Each client keeps one UDP source port on 127.0.0.2, so a restart of its
+  # dialer doesn't move it to a new address in Libreswan's eyes
+  sport=$(grep -oP '^REV_SRC_PORT=\K[0-9]+' "$f" 2>/dev/null) || {
+    sport=$((20000 + $(printf '%s' "$name" | cksum | cut -d' ' -f1) % 10000))
+    while grep -qsx "REV_SRC_PORT=$sport" "$REVERSE_DIR"/*.env; do sport=$((sport + 1)); done
+  }
+  install -d -m 700 "$STATE_DIR" "$REVERSE_DIR"
+  (umask 077; printf 'REV_HOST=%s\nREV_PORT=%s\nREV_TOKEN=%s\nREV_SRC_PORT=%s\n' \
+    "$host" "$port" "$token" "$sport" > "$f")
+  udptcp_py > "$SSH_HELPER"
+  chmod 755 "$SSH_HELPER"
+  cat > "$REVERSE_UNIT" << EOF
+[Unit]
+Description=swanlink reverse dialer for client %i (IKEv2 over TCP)
+After=network-online.target ipsec.service
+Wants=network-online.target
+
+[Service]
+EnvironmentFile=$REVERSE_DIR/%i.env
+ExecStart=/usr/bin/python3 $SSH_HELPER dial \${REV_HOST}:\${REV_PORT} \${REV_TOKEN} 127.0.0.2:\${REV_SRC_PORT} auto 4500
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target
+EOF
+  systemctl daemon-reload
+  systemctl enable "swanlink-reverse@$name" >/dev/null 2>&1 || true
+  systemctl restart "swanlink-reverse@$name"
+  ok "Reverse: this server dials $host:$port for '$name'."
+}
+
+reverse_remove() {
+  local name=$1
+  [ -f "$REVERSE_DIR/$name.env" ] || return 0
+  systemctl disable --now "swanlink-reverse@$name" >/dev/null 2>&1 || true
+  rm -f "${REVERSE_DIR:?}/${name:?}.env"
+  ok "Reverse dialer for '$name' removed."
+}
+
+reverse_list() {
+  local f name
+  for f in "$REVERSE_DIR"/*.env; do
+    [ -f "$f" ] || continue
+    name=$(basename "$f" .env)
+    printf '  %-20s %-24s %s\n' "$name" \
+      "$(grep -oP '^REV_HOST=\K\S+' "$f"):$(grep -oP '^REV_PORT=\K\S+' "$f")" \
+      "$(systemctl is-active "swanlink-reverse@$name" 2>/dev/null || true)"
+  done
+}
+
+cmd_reverse() {
+  case ${1:-list} in
+    -h|--help) usage_reverse ;;
+    list)
+      need_root reverse
+      reverse_list ;;
+    remove)
+      need_root reverse
+      [ -n "${2:-}" ] || die "Usage: swanlink reverse remove <name>"
+      valid_name "$2"
+      [ -f "$REVERSE_DIR/$2.env" ] || die "No reverse dialer for '$2'."
+      reverse_remove "$2" ;;
+    *) die "Usage: swanlink reverse [list | remove <name>]" ;;
+  esac
+}
+
+# Contents of the client env file for an auto payload, or nothing when the
+# server offers only the direct method (then the classic payload is used).
+auto_env() {
+  local name=$1 srv=$2
+  [ "${OPT_AUTO:-1}" = 1 ] || return 0
+  [ -f "$SERVE_ENV" ] || [ -f "$REVERSE_DIR/$name.env" ] || [ -n "${OPT_RELAYS:-}" ] || return 0
+  printf 'SL_SERVER=%s\n' "$srv"
+  if [ -f "$SERVE_ENV" ]; then
+    (
+      # shellcheck disable=SC1090
+      . "$SERVE_ENV"
+      [ "${SERVE_TCP:-0}" != 0 ] && printf 'SL_TCP_PORT=%s\n' "$SERVE_TCP"
+      [ "${SERVE_TLS:-0}" != 0 ] && printf 'SL_TLS_PORT=%s\n' "$SERVE_TLS"
+      [ -n "${SERVE_SNI:-}" ] && printf 'SL_SNI=%s\n' "$SERVE_SNI"
+      true
+    )
+  fi
+  [ -n "${OPT_RELAYS:-}" ] && printf 'SL_RELAYS=%q\n' "${OPT_RELAYS# }"
+  if [ -f "$REVERSE_DIR/$name.env" ]; then
+    printf 'SL_REVERSE_PORT=%s\nSL_REVERSE_TOKEN=%s\n' \
+      "$(grep -oP '^REV_PORT=\K\S+' "$REVERSE_DIR/$name.env")" \
+      "$(grep -oP '^REV_TOKEN=\K\S+' "$REVERSE_DIR/$name.env")"
+  fi
+  printf 'SL_MODE=direct\n'
+}
+
+# ---------------------------------------------------------------------------
 # Shared commands
 # ---------------------------------------------------------------------------
 
@@ -1561,7 +2366,7 @@ ask_relay_target() {
 
 ask_via() {
   local v
-  read -rp "Connect via (direct, ssh, or a relay address): " v
+  read -rp "Connect via (auto, direct, tcp, tls, reverse, ssh, or a relay address): " v
   printf '%s' "$v"
 }
 
@@ -1582,6 +2387,7 @@ cmd_menu() {
    3) List clients
    4) Revoke client
    5) Status
+   6) Serve IKEv2 over TCP/TLS too
 M
     elif client_conn >/dev/null; then
       cat >&2 << 'M'
@@ -1590,7 +2396,8 @@ M
    2) Tunnel down
    3) Status
    4) Remove tunnel
-   6) Change how it connects (direct / ssh / relay)
+   6) Change how it connects (auto / direct / tcp / tls / reverse / ssh / relay)
+   7) Test every way to reach the server
 M
       if is_relay; then
         cat >&2 << 'M'
@@ -1626,6 +2433,7 @@ M
         3) run cmd_list ;;
         4) run cmd_revoke "$(ask_name)" ;;
         5) run cmd_status ;;
+        6) run cmd_serve ;;
         u) run cmd_update ;;
         q|Q|'') return 0 ;;
       esac
@@ -1637,6 +2445,7 @@ M
         4) run cmd_remove ;;
         5) if is_relay; then run cmd_relay remove; else run cmd_relay "$(ask_relay_target)"; fi ;;
         6) run cmd_via "$(ask_via)" ;;
+        7) run cmd_test ;;
         u) run cmd_update ;;
         q|Q|'') return 0 ;;
       esac
@@ -1676,6 +2485,11 @@ Server commands (run on the VPN server):
   list                 List client certificates
   revoke <name> [-y]   Revoke a client (it can no longer connect)
   delete <name> [-y]   Delete a client certificate (does not revoke)
+  serve [--tcp-port N] [--tls-port N] [--no-tcp|--no-tls] [--sni NAME] | status | remove
+                       Also accept IKEv2 over TCP (default 14501) and TLS
+                       (default 14502), for networks that drop UDP 500/4500
+  reverse [list | remove <name>]
+                       List or remove reverse dialers (see add --reverse)
   bridge-server [PORT] | status | remove
                        Accept SSH-bridged clients on TCP PORT (default 14501),
                        so the bridge machine only needs an ssh port forward
@@ -1685,9 +2499,10 @@ Client commands (run on a machine connected with a swanlink command):
   down                 Bring the tunnel down (traffic goes out directly)
   enable | disable     Turn autostart on boot on / off
   remove [-y]          Remove the tunnel config from this machine
-  via [direct|ssh|ADDR]
-                       Show or change how the tunnel reaches the server:
-                       directly, through an SSH bridge, or through a relay
+  test                 Test every way to reach the server: replies and speed
+  via [auto|direct|tcp|tls|reverse|ssh|ADDR]
+                       Show or change how the tunnel reaches the server
+                       (auto: test them all and use the best)
 
 Bridge (run on any machine that reaches the VPN server and can SSH to a client):
   bridge <user@client> <vpn-server> [--port N | --tcp-port N] [-- SSH_OPTIONS]
@@ -1711,6 +2526,12 @@ Options for add/show:
   --server ADDR        Server identity/address (default: server's IKEv2 ID)
   --via RELAY          Connect through a relay at RELAY instead of directly
   --via-ssh            Connect through an SSH bridge (see 'swanlink bridge')
+  --relay RELAY        Offer a relay as one more method (repeatable)
+  --reverse HOST[:PORT]
+                       Offer the reverse method: this server dials the client
+                       at HOST:PORT (default port 14503). For networks that
+                       block connections out but allow them in
+  --no-auto            Only the direct method, even if serve/relays are set up
   -o, --out FILE       Also save the command to FILE (mode 600)
   --raw                Print only the command (no colors, no clipboard)
   --no-copy            Do not copy to clipboard
@@ -1723,6 +2544,9 @@ Examples:
   sudo swanlink relay 203.0.113.10          # on the relay box
   sudo swanlink add office-box --via 198.51.100.7
   sudo swanlink add office-box --via-ssh
+  sudo swanlink serve                       # add tcp + tls methods
+  sudo swanlink add iran-box --reverse 203.0.113.50:8080
+  sudo swanlink test                        # on a client
   swanlink bridge admin@office-box 203.0.113.10   # on your PC
   sudo swanlink down
 EOF
@@ -1778,12 +2602,17 @@ EOF
 
 usage_via() {
   cat << 'EOF'
-Usage: swanlink via [direct|ssh|ADDRESS]
+Usage: swanlink via [auto|direct|tcp|tls|reverse|ssh|ADDRESS] [--no-restart]
 
 Changes how this client reaches the VPN server, keeping its certificate.
 No new command from the server needed. Without an argument, shows status.
 
+  auto       Test every method (see 'swanlink test') and use the best
   direct     Connect straight to the server (its certificate identity)
+  tcp, tls   IKEv2 inside a TCP or TLS stream to the server's 'swanlink
+             serve' ports (default 14501 / 14502)
+  reverse    The server dials in to this machine (set up with
+             'swanlink add <name> --reverse <this-host>[:PORT]')
   ssh        Connect through an SSH bridge: run 'swanlink bridge' on a
              machine that reaches the server and can SSH here
   ADDRESS    Connect through a relay at ADDRESS (see 'swanlink relay'),
@@ -1812,9 +2641,56 @@ It reconnects when SSH drops. Stop it with Ctrl-C.
 EOF
 }
 
+usage_serve() {
+  cat << EOF
+Usage: swanlink serve [--tcp-port N] [--tls-port N] [--no-tcp | --no-tls] [--sni NAME]
+       swanlink serve status | remove
+
+Run on the VPN server. Accepts IKEv2 inside a TCP stream (default port
+$SERVE_TCP_PORT) and inside TLS (default $SERVE_TLS_PORT), and hands it to Libreswan on
+UDP 4500. For client networks that drop UDP 500/4500. TLS uses a self-signed
+certificate; the IKEv2 certificate inside authenticates the server. --sni sets
+the name clients send in the TLS handshake. Opens the ports in ufw if active.
+
+Then 'swanlink add/show <name>' prints commands that offer these methods, and
+the client picks the best one that works. Replaces bridge-server (same
+protocol on the TCP port).
+EOF
+}
+
+usage_reverse() {
+  cat << 'EOF'
+Usage: swanlink reverse [list | remove <name>]
+
+Reverse method: the VPN server dials the client, for client networks that
+block connections out but allow them in. Set up per client with:
+
+  swanlink add <name> --reverse HOST[:PORT]     (default port 14503)
+
+The client listens on TCP PORT (and opens it to this server in ufw) and only
+accepts the server, which proves itself with a per-client token.
+EOF
+}
+
+usage_test() {
+  cat << 'EOF'
+Usage: swanlink test
+
+Run on a client. Sends IKEv2 requests to the server through every method
+this client knows (direct, relays, tcp, tls, reverse) and shows how many got
+an answer and the round-trip time. Then: swanlink via <best> or via auto.
+EOF
+}
+
 usage_client() {
   cat << 'EOF'
-Usage: swanlink add|show <name> [--server ADDR] [--via RELAY | --via-ssh] [-o FILE] [--raw] [--no-copy] [--no-sudo]
+Usage: swanlink add|show <name> [--server ADDR] [--via RELAY | --via-ssh]
+                         [--relay RELAY]... [--reverse HOST[:PORT]] [--no-auto]
+                         [-o FILE] [--raw] [--no-copy] [--no-sudo]
+
+If the server offers more methods (swanlink serve, --relay, --reverse), the
+command also installs swanlink on the client, tests every method, and uses
+the best one.
 
 Use a unique name per client machine.
 EOF
@@ -1838,6 +2714,9 @@ main() {
     disable)              cmd_disable ;;
     remove)               cmd_remove "$@" ;;
     via)                  cmd_via "$@" ;;
+    test)                 cmd_test "$@" ;;
+    serve)                cmd_serve "$@" ;;
+    reverse)              cmd_reverse "$@" ;;
     relay)                cmd_relay "$@" ;;
     bridge)               cmd_bridge "$@" ;;
     bridge-server)        cmd_bridge_server "$@" ;;

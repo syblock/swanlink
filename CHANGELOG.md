@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.5.0 — 2026-12-09
+
+- New: several ways to reach the server, for networks that drop IKEv2. All of them carry the same IKEv2 and IPsec packets, so the whole host and Docker still go through the VPN.
+  - `swanlink serve` on the server accepts IKEv2 inside TCP (port 14501) and TLS (port 14502). Replaces `bridge-server`, which speaks the same protocol on its TCP port.
+  - `swanlink add <name> --reverse HOST[:PORT]`: the server dials the client (default port 14503), for networks that block connections out but allow them in. The client accepts only the server, which proves itself with a per-client token. `swanlink reverse list|remove` manages the dialers; `revoke` and `delete` remove them.
+  - `add --relay ADDR` (repeatable) offers relays as methods.
+- When the server offers more than the direct method, the one-line client command also installs swanlink on the client, tests every method and connects through the best one. Otherwise it is the same command as before (byte for byte).
+- New client command `swanlink test`: sends IKEv2 requests through every method and shows replies and round-trip time. `swanlink via` takes `auto`, `tcp`, `tls` and `reverse`.
+- `add --no-auto` prints the plain direct command.
+
 ## 1.4.2 — 2026-12-08
 
 - Fix clients where `status` says the tunnel is up but traffic still goes out directly. strongSwan adds its `lookup 220` routing rule only when charon starts, and systemd-networkd deletes rules it didn't create whenever it reconfigures a link (DHCP renew, `netplan apply`). New clients now get `/etc/systemd/networkd.conf.d/swanlink.conf` (`ManageForeignRoutingPolicyRules=no`, `ManageForeignRoutes=no`), and the up/down hook adds the rule back on every connect.
