@@ -13,7 +13,7 @@
 
 set -Eeuo pipefail
 
-VERSION="1.6.0"
+VERSION="1.6.1"
 REPO="${SWANLINK_REPO:-syblock/swanlink}"
 BRANCH="${SWANLINK_BRANCH:-main}"
 RAW_URL="https://raw.githubusercontent.com/${REPO}/${BRANCH}"
@@ -1637,20 +1637,74 @@ mode_helper_args() {
   esac
 }
 
+ufw_active() {
+  command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q 'Status: active'
+}
+
+# swanlink only ever adds and deletes rules of the form
+# "PORT/tcp ALLOW FROM-IP # COMMENT". It never deletes a rule it didn't add:
+# a rule that already exists (any comment, or none) is left alone, and only
+# rules that carry swanlink's comment are deleted.
+
+# ufw_rule_line PORT IP: the ufw status line for "allow PORT/tcp from IP"
+ufw_rule_line() {
+  ufw status 2>/dev/null | grep -E "^$1/tcp[[:space:]]+ALLOW[[:space:]]+$(printf '%s' "$2" | sed 's/\./\\./g')([[:space:]]|\$)" | head -n1
+}
+
+# ufw_open PORT IP COMMENT: add the rule; fails if it already existed (then
+# it isn't ours to delete later)
+ufw_open() {
+  [ -z "$(ufw_rule_line "$1" "$2")" ] || return 1
+  ufw allow from "$2" to any port "$1" proto tcp comment "$3" >/dev/null 2>&1
+}
+
+# ufw_close PORT IP COMMENT: delete the rule only if swanlink added it
+ufw_close() {
+  ufw_rule_line "$1" "$2" | grep -q "# $3\$" || return 0
+  ufw delete allow from "$2" to any port "$1" proto tcp >/dev/null 2>&1 || true
+}
+
+# TCP ports something else already uses: listening sockets, and ports that
+# iptables NAT sends elsewhere (Docker, port forwards), where a listener here
+# would never see the traffic. Our own helper (SSH_HELPER) doesn't count.
+used_tcp_ports() {
+  local line pid
+  ss -Hltnp 2>/dev/null | while read -r line; do
+    pid=$(printf '%s' "$line" | grep -oP 'pid=\K[0-9]+' | head -n1 || true)
+    if [ -n "$pid" ] && tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null | grep -qF "$SSH_HELPER"; then
+      continue
+    fi
+    printf '%s\n' "$line" | awk '{print $4}' | grep -oE '[0-9]+$'
+  done
+  if command -v iptables >/dev/null 2>&1; then
+    iptables -t nat -S 2>/dev/null | grep -E -- '-j (DNAT|REDIRECT)' | grep -v -- '-p udp' \
+      | grep -oP -- '--dports? \K[0-9,:]+' | tr ',' '\n' | while IFS=: read -r a b; do
+        if [ -n "$b" ] && [ $((b - a)) -lt 2000 ]; then seq "$a" "$b"; else echo "$a"; fi
+      done
+  fi
+}
+
+port_used() { used_tcp_ports | sort -u | grep -qx "$1"; }
+
+# A free UDP port on 127.0.0.x, starting at $1
+free_udp_port() {
+  local p=$1
+  while ss -Huan 2>/dev/null | awk '{print $4}' | grep -qE ":$p\$"; do p=$((p + 1)); done
+  echo "$p"
+}
+
 # Open (on) or close (off) the reverse port to the VPN server in ufw, if
 # ufw is active. Other firewalls are left to the user.
 reverse_fw() {
   local ip
   [ -n "$SL_REVERSE_PORT" ] || return 0
-  command -v ufw >/dev/null 2>&1 || return 0
-  ufw status 2>/dev/null | grep -q 'Status: active' || return 0
+  ufw_active || return 0
   ip=$(resolve_ipv4 "$SL_SERVER")
   [ -n "$ip" ] || return 0
   if [ "$1" = on ]; then
-    ufw allow from "$ip" to any port "$SL_REVERSE_PORT" proto tcp comment swanlink-reverse >/dev/null 2>&1 \
-      || warn "Could not open TCP $SL_REVERSE_PORT for $ip in ufw."
+    ufw_open "$SL_REVERSE_PORT" "$ip" swanlink-reverse || true
   else
-    ufw delete allow from "$ip" to any port "$SL_REVERSE_PORT" proto tcp >/dev/null 2>&1 || true
+    ufw_close "$SL_REVERSE_PORT" "$ip" swanlink-reverse
   fi
 }
 
@@ -1682,19 +1736,23 @@ client_probe() {
   if [ -n "$SL_REVERSE_PORT" ] && [ -n "$SL_REVERSE_TOKEN" ]; then
     if [ "$SL_MODE" = reverse ] && systemctl is-active swanlink-sshudp >/dev/null 2>&1; then
       rev_port=$SSH_UDP_PORT
+    elif port_used "$SL_REVERSE_PORT"; then
+      warn "TCP $SL_REVERSE_PORT is used by another program here; not testing reverse."
     else
       # Listen for the server's dialer for the length of the test
-      rev_port=$PROBE_UDP_PORT
+      rev_port=$(free_udp_port "$PROBE_UDP_PORT")
       reverse_fw on
       fw_opened=1
       python3 "$helper" listen "$rev_port" "$SL_REVERSE_PORT" "$SL_REVERSE_TOKEN" 2>/dev/null &
       rev_pid=$!
     fi
-    for _ in $(seq 1 15); do
-      ss -Htn state established "( sport = :$SL_REVERSE_PORT )" 2>/dev/null | grep -q . && break
-      sleep 1
-    done
-    specs+=("reverse:local:127.0.0.1:$rev_port")
+    if [ -n "$rev_port" ]; then
+      for _ in $(seq 1 15); do
+        ss -Htn state established "( sport = :$SL_REVERSE_PORT )" 2>/dev/null | grep -q . && break
+        sleep 1
+      done
+      specs+=("reverse:local:127.0.0.1:$rev_port")
+    fi
   fi
   python3 "$helper" probe "$count" "${specs[@]}" || true
   if [ -n "$rev_pid" ]; then
@@ -1771,6 +1829,9 @@ client_switch() {
     reverse) right=127.0.0.1
              [ -n "$SL_REVERSE_TOKEN" ] \
                || die "This client has no reverse setup. On the server: swanlink show <name> --reverse <this-host>[:PORT]"
+             if port_used "$SL_REVERSE_PORT"; then
+               die "TCP $SL_REVERSE_PORT is used by another program here. Pick another port: sudo swanlink reverse offer"
+             fi
              desc="with the server dialing in on TCP $SL_REVERSE_PORT" ;;
     -*)      die "Unknown option for via: $mode" ;;
     *)       right=$mode; desc="through $mode (relay) to $SL_SERVER" ;;
@@ -2230,6 +2291,10 @@ cmd_serve() {
   need_root serve
   is_server || die "Run serve on the VPN server."
   need_cmd python3 openssl
+  for p in $tcp $tls; do
+    [ "$p" = 0 ] && continue
+    port_used "$p" && die "TCP $p is used by another program here. Pick another with --tcp-port / --tls-port."
+  done
 
   install -d -m 700 "$STATE_DIR"
   udptcp_py > "$SSH_HELPER"
@@ -2269,7 +2334,7 @@ EOF
   sleep 1
   systemctl is-active swanlink-serve >/dev/null 2>&1 \
     || die "serve failed to start. See: journalctl -u swanlink-serve -n 20"
-  if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q 'Status: active'; then
+  if ufw_active; then
     for p in $tcp $tls; do
       [ "$p" = 0 ] || ufw allow "$p/tcp" comment swanlink >/dev/null 2>&1 || true
     done
@@ -2295,7 +2360,10 @@ reverse_setup() {
   # dialer doesn't move it to a new address in Libreswan's eyes
   sport=$(grep -oP '^REV_SRC_PORT=\K[0-9]+' "$f" 2>/dev/null) || {
     sport=$((20000 + $(printf '%s' "$name" | cksum | cut -d' ' -f1) % 10000))
-    while grep -qsx "REV_SRC_PORT=$sport" "$REVERSE_DIR"/*.env; do sport=$((sport + 1)); done
+    while grep -qsx "REV_SRC_PORT=$sport" "$REVERSE_DIR"/*.env \
+      || ss -Huan 2>/dev/null | awk '{print $4}' | grep -qE ":$sport\$"; do
+      sport=$((sport + 1))
+    done
   }
   install -d -m 700 "$STATE_DIR" "$REVERSE_DIR"
   (umask 077; printf 'REV_HOST=%s\nREV_PORT=%s\nREV_TOKEN=%s\nREV_SRC_PORT=%s\n' \
@@ -2363,16 +2431,26 @@ outside_ip() {
   curl -4 -s --max-time 8 ${src:+--interface "$src"} https://api.ipify.org 2>/dev/null || true
 }
 
+# reverse_offer_ports [LIST]: LIST (or the default candidates plus every TCP
+# port ufw allows), minus ports something else uses
 reverse_offer_ports() {
   local p used
-  used=$(ss -Hltn 2>/dev/null | awk '{print $4}' | grep -oE '[0-9]+$' | sort -u)
+  used=$(used_tcp_ports | sort -u)
   {
-    printf '%s\n' "$REVERSE_OFFER_PORTS" | tr ' ' '\n'
-    if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q 'Status: active'; then
-      ufw status 2>/dev/null | grep -oP '^\d+(?=(/tcp)?\s+ALLOW\s+Anywhere\s*$)' || true
+    if [ -n "${1:-}" ]; then
+      printf '%s\n' "$1" | tr -s ', ' '\n'
+    else
+      printf '%s\n' "$REVERSE_OFFER_PORTS" | tr ' ' '\n'
+      if ufw_active; then
+        ufw status 2>/dev/null | grep -oP '^\d+(?=(/tcp)?\s+ALLOW\s+Anywhere\s*$)' || true
+      fi
     fi
-  } | awk '!seen[$0]++' | while read -r p; do
-    printf '%s\n' "$used" | grep -qx "$p" || echo "$p"
+  } | grep -E '^[0-9]+$' | awk '!seen[$0]++' | while read -r p; do
+    if printf '%s\n' "$used" | grep -qx "$p"; then
+      [ -n "${1:-}" ] && warn "Port $p is used by another program here; not offering it."
+    else
+      echo "$p"
+    fi
   done | head -n 30
 }
 
@@ -2402,11 +2480,7 @@ reverse_offer() {
     [ -n "$ip" ] || die "Could not find this host's public IP; pass --ip ADDR."
   fi
   [[ $ip =~ ^[A-Za-z0-9.-]+$ ]] || die "Invalid --ip: $ip"
-  if [ -n "$ports" ]; then
-    list=$(printf '%s' "$ports" | tr -s ', ' '\n' | grep -E '^[0-9]+$' || true)
-  else
-    list=$(reverse_offer_ports)
-  fi
+  list=$(reverse_offer_ports "$ports")
   [ -n "$list" ] || die "No free port to offer; pass --ports LIST."
   token=${SL_REVERSE_TOKEN:-$(openssl rand -hex 16)}
 
@@ -2414,12 +2488,13 @@ reverse_offer() {
   helper="$TMP/udptcp.py"
   udptcp_py > "$helper"
   out="$TMP/chosen"
-  # Open the offered ports to the server only, for the length of the offer
-  if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q 'Status: active'; then
-    local sip
+  # Open the offered ports to the server only, for the length of the offer.
+  # Rules that already exist stay as they are and are not deleted afterwards.
+  local sip=""
+  if ufw_active; then
     sip=$(resolve_ipv4 "$SL_SERVER")
     for p in $list; do
-      ufw allow from "$sip" to any port "$p" proto tcp comment swanlink-offer >/dev/null 2>&1 && opened+=("$p")
+      ufw_open "$p" "$sip" swanlink-offer && opened+=("$p")
     done
   fi
   # shellcheck disable=SC2086
@@ -2441,7 +2516,7 @@ reverse_offer() {
   if [ ${#opened[@]} -gt 0 ]; then
     info "Closing the offered ports in ufw"
     for p in "${opened[@]}"; do
-      ufw delete allow from "$(resolve_ipv4 "$SL_SERVER")" to any port "$p" proto tcp >/dev/null 2>&1 || true
+      ufw_close "$p" "$sip" swanlink-offer
     done
   fi
   [[ $port =~ ^[0-9]+$ ]] || die "The server didn't pick a port in time. Run 'swanlink reverse offer' again."

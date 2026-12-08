@@ -187,6 +187,8 @@ It listens on common web and CDN ports (8080, 80, 443, 8443, 2052–2096, ...) p
 sudo swanlink reverse accept box1 203.0.113.50 <token> 8080,8443,8880,...
 ```
 
+Ports that something else uses (a listener, or a Docker/iptables port forward) are never offered. swanlink only adds ufw rules of the form "PORT/tcp ALLOW from the VPN server", and later deletes only the ones it added; rules you already have, such as 22, 80 or 443, are left alone.
+
 Paste it on the VPN server. The server tests every port, counting only those where data gets back (some filters let the connection open and then drop everything), sets up its dialer on the fastest one and tells the client. The client then switches to `reverse` by itself and closes the other ports. The offer waits 15 minutes. Options: `--ports 8080,9000` to offer only those, `--ip ADDR` if the server should dial a different address.
 
 Later, on the client:

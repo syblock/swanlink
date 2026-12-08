@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.6.1 — 2026-12-09
+
+- Fix: `reverse offer`, `test` and switching away from `reverse` could delete a ufw rule the user had added for the same port and server IP. swanlink now only deletes rules it added (marked with its comment) and leaves existing rules alone. It never adds or deletes rules other than "PORT/tcp ALLOW from the VPN server".
+- Ports used by something else are no longer offered or used: `reverse offer`, `via reverse`, `test` and `serve` skip or refuse TCP ports that have a listener, or that iptables NAT forwards elsewhere (Docker, port forwards). The server's per-client UDP port and the test's UDP port also skip ports in use.
+
 ## 1.6.0 — 2026-12-09
 
 - New: `swanlink reverse offer` on a client finds a port the server can dial, so you don't pick one by hand. The client listens on common web/CDN ports and every port ufw allows (opened to the server only), and prints a `swanlink reverse accept ...` line. Pasted on the server, it tests every port, keeps only those where data gets back, dials the fastest, and the client switches to the reverse method by itself. Works on clients provisioned by any version after `swanlink update`.
