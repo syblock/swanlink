@@ -72,6 +72,7 @@ Run `sudo swanlink` with no arguments for an interactive menu.
 | `swanlink delete <name> [-y]` | Delete a client certificate (does **not** revoke it) |
 | `swanlink serve [--tcp-port N] [--tls-port N] [--no-tcp\|--no-tls] [--sni NAME]` / `status` / `remove` | Also accept IKEv2 inside TCP (default 14501) and TLS (default 14502). See [Several ways to connect](#several-ways-to-connect) |
 | `swanlink reverse [list \| remove <name>]` | List or remove the reverse dialers set up with `add --reverse` |
+| `swanlink reverse accept <name> <ip> <token> <ports>` | Paste the line from `reverse offer` on a client: test its ports and dial it on the best one |
 | `swanlink bridge-server [PORT]` / `status` / `remove` | Accept SSH-bridged clients on TCP `PORT` (default 14501), so the bridge machine only needs an ssh port forward. See [Connecting through an SSH bridge](#connecting-through-an-ssh-bridge) |
 
 Options for `add` and `show`:
@@ -97,6 +98,7 @@ Options for `add` and `show`:
 | `swanlink down` | Bring the tunnel down. Traffic goes out directly |
 | `swanlink enable` / `disable` | Turn reconnect on boot on or off (on by default) |
 | `swanlink remove [-y]` | Remove the tunnel and its keys from this machine |
+| `swanlink reverse offer [--ports LIST] [--ip ADDR]` | Let the server find a port it can dial this client on. Prints a line to paste on the server, then switches to the reverse method |
 | `swanlink test` | Test every way this client knows to reach the server. Shows how many IKEv2 requests got an answer and the round-trip time |
 | `swanlink via [auto\|direct\|tcp\|tls\|reverse\|ssh\|ADDR]` | Show or change how the tunnel reaches the server. `auto` tests every method and uses the best one. Keeps the certificate, so you don't need a new command from the server |
 
@@ -173,6 +175,20 @@ Paste the printed line on `box1`. It prints something like:
  ✓  Best: reverse
 ```
 
+**Let swanlink find the port.** You don't have to know which port the client's network lets in. On a client that already has a tunnel config (any version, after `swanlink update`):
+
+```bash
+sudo swanlink reverse offer
+```
+
+It listens on common web and CDN ports (8080, 80, 443, 8443, 2052–2096, ...) plus every TCP port ufw allows, opens them in ufw for the server only, and prints one line for the server:
+
+```text
+sudo swanlink reverse accept box1 203.0.113.50 <token> 8080,8443,8880,...
+```
+
+Paste it on the VPN server. The server tests every port, counting only those where data gets back (some filters let the connection open and then drop everything), sets up its dialer on the fastest one and tells the client. The client then switches to `reverse` by itself and closes the other ports. The offer waits 15 minutes. Options: `--ports 8080,9000` to offer only those, `--ip ADDR` if the server should dial a different address.
+
 Later, on the client:
 
 ```bash
@@ -187,7 +203,7 @@ Things to know:
 - For `reverse`, the client listens on the port and opens it in ufw for the server's IP only. The server proves itself with a per-client token from the command. Pick a port the client's network lets in; in some data centers only a few ports, such as 8080, are open. Each client keeps a fixed UDP port on the server (`127.0.0.2`), so restarting its dialer (`swanlink-reverse@NAME`) doesn't break the tunnel.
 - `tcp`, `tls`, `reverse` and `ssh` run IPsec over TCP, so they are slower than UDP on lossy links. `auto` prefers UDP when both work about equally well.
 - The server's methods are read when the command is made. After `serve` or a new relay, run `swanlink show <name>` and paste the new command on the client.
-- Clients set up before 1.5.0: run `sudo swanlink update && sudo swanlink via auto`. It also tries `tcp` and `tls` on the default ports. For `reverse`, the client needs a new command (`swanlink show <name> --reverse ...`), because only the server knows its token.
+- Clients set up before 1.5.0: run `sudo swanlink update && sudo swanlink via auto`. It also tries `tcp` and `tls` on the default ports. For `reverse`, run `sudo swanlink reverse offer` on the client and paste its line on the server.
 
 ## Connecting through a relay
 

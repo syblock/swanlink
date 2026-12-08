@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.6.0 — 2026-12-09
+
+- New: `swanlink reverse offer` on a client finds a port the server can dial, so you don't pick one by hand. The client listens on common web/CDN ports and every port ufw allows (opened to the server only), and prints a `swanlink reverse accept ...` line. Pasted on the server, it tests every port, keeps only those where data gets back, dials the fastest, and the client switches to the reverse method by itself. Works on clients provisioned by any version after `swanlink update`.
+- The client picks the address the server should dial from its own default route when that address is public, instead of an IP-echo service, which names the shared gateway on some networks.
+
 ## 1.5.1 — 2026-12-09
 
 - Clients provisioned before 1.5.0 now find `swanlink serve` without a new command from the server: `swanlink test` and `via auto` also try tcp and tls on the default ports (14501, 14502) when the client has no `/etc/swanlink/client.env`. So on an old client, `sudo swanlink update && sudo swanlink via auto` is enough for tcp/tls. Reverse still needs a new command (`swanlink show <name> --reverse ...`), because only the server knows the client's token.
