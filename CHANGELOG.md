@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.7.0 — 2026-12-09
+
+- New: `swanlink bypass add|remove|list|apply` on a client sends traffic to chosen hosts, IPs or CIDRs directly, outside the tunnel, for the host and its Docker containers. Everything else still goes through the VPN. Hostnames are resolved again each time the tunnel comes up. Works on clients provisioned by any version after `swanlink update`; the client command from the server is unchanged.
+- `swanlink status` on a client lists the bypassed destinations. `swanlink remove` also removes the bypass rules and list.
+
 ## 1.6.3 — 2026-12-09
 
 - `reverse offer`: only one offer runs at a time. A second one used to see the first one's ports as taken and offer almost nothing; it now stops with the first one's pid.

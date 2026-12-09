@@ -101,6 +101,7 @@ Options for `add` and `show`:
 | `swanlink reverse offer [--ports LIST] [--ip ADDR]` | Let the server find a port it can dial this client on. Prints a line to paste on the server, then switches to the reverse method |
 | `swanlink test` | Test every way this client knows to reach the server. Shows how many IKEv2 requests got an answer and the round-trip time |
 | `swanlink via [auto\|direct\|tcp\|tls\|reverse\|ssh\|ADDR]` | Show or change how the tunnel reaches the server. `auto` tests every method and uses the best one. Keeps the certificate, so you don't need a new command from the server |
+| `swanlink bypass [list \| add DEST... \| remove DEST... \| apply]` | Send traffic to some hosts, IPs or CIDRs directly instead of through the tunnel. See [Reaching some destinations directly](#reaching-some-destinations-directly) |
 
 The client commands also work on machines set up by the older version of this script, where the connection is named `cgvpn`.
 
@@ -291,6 +292,23 @@ Things to know:
 - The client's sshd must allow TCP forwarding (`AllowTcpForwarding yes`, the default).
 - If the PC's network drops without closing the SSH session, the client's sshd keeps port 14501 until it notices, and new bridge connections fail with "remote port forwarding failed". The bridge retries on its own. To shorten the wait, set `ClientAliveInterval 15` and `ClientAliveCountMax 3` in the client's `/etc/ssh/sshd_config`.
 - To switch an existing client, run `sudo swanlink via ssh` on it. To go back, run `sudo swanlink via direct`, or `sudo swanlink via 198.51.100.7` for a relay. `via` keeps the certificate, so you don't need a new command from the server. `swanlink remove` also removes the helper.
+
+## Reaching some destinations directly
+
+A client sends all its traffic through the VPN. Sometimes a few destinations should not go that way: a server in the client's own country that blocks the VPN server's IP, or a service that only accepts the client's own IP. `swanlink bypass` sends traffic to those destinations straight out of the client's own network, while everything else keeps using the tunnel:
+
+```bash
+sudo swanlink bypass add intranet.example.ir 185.105.239.0/24
+swanlink bypass list
+sudo swanlink bypass remove 185.105.239.0/24
+```
+
+- It covers the host and its Docker containers.
+- Entries are IPv4 addresses, IPv4 CIDRs or hostnames. Hostnames are resolved when the rules are applied: on `add` and `remove`, each time the tunnel comes up, and on `swanlink bypass apply`. If a hostname's address changes, run `apply`.
+- The list is kept in `/etc/swanlink/bypass` and survives reconnects and reboots. `swanlink status` shows it.
+- It works on clients set up by any version: no new command from the server is needed. Run `sudo swanlink update` first if the client has an older swanlink.
+
+How it works: for each destination, swanlink adds a routing rule (priority 210, before the tunnel's table 220) that sends it to the main routing table. The kernel then uses the host's real IP as the source, which the IPsec policy doesn't cover, so the packet leaves directly. For containers, a `MASQUERADE` rule (comment `swanlink-bypass`) placed above the tunnel's SNAT rule gives them the real IP too. The first `add` also adds one line to the up/down hook, so the rules are rebuilt each time the tunnel comes up.
 
 ## Copying to the clipboard
 
