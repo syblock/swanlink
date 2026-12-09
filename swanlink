@@ -13,7 +13,7 @@
 
 set -Eeuo pipefail
 
-VERSION="1.7.0"
+VERSION="1.7.1"
 REPO="${SWANLINK_REPO:-syblock/swanlink}"
 BRANCH="${SWANLINK_BRANCH:-main}"
 RAW_URL="https://raw.githubusercontent.com/${REPO}/${BRANCH}"
@@ -1997,6 +1997,7 @@ bypass_clear() {
 # Replaces every bypass rule with the ones the list asks for now.
 bypass_apply() {
   local quiet=${1:-0} e net nets n=0 missing=""
+  local -A seen=()
   bypass_clear
   while read -r e; do
     [ -n "$e" ] || continue
@@ -2006,6 +2007,9 @@ bypass_apply() {
       continue
     fi
     while read -r net; do
+      # two entries can resolve to the same address (hosts on one server)
+      [ -z "${seen[$net]:-}" ] || continue
+      seen[$net]=1
       ip rule add pref "$BYPASS_PRIO" to "$net" table main
       if command -v iptables >/dev/null 2>&1; then
         iptables -t nat -I POSTROUTING 1 -s "$BYPASS_SRC" -d "$net" \
