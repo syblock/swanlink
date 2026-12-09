@@ -132,7 +132,7 @@ sudo ipsec up swanlink
 | Command | What it does |
 |---|---|
 | `swanlink status` | Show server status and connected clients, or client tunnel state and public IP |
-| `swanlink update` | Update swanlink to the latest version |
+| `swanlink update` | Update swanlink to the latest version. Also refreshes the TCP helper (`/etc/swanlink/udptcp.py`) and restarts the services that use it |
 | `swanlink uninstall [--vpn]` | Remove swanlink. `--vpn` also uninstalls the VPN server and **all** client certificates |
 | `swanlink menu` | Interactive menu |
 

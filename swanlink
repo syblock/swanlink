@@ -13,7 +13,7 @@
 
 set -Eeuo pipefail
 
-VERSION="1.7.1"
+VERSION="1.7.2"
 REPO="${SWANLINK_REPO:-syblock/swanlink}"
 BRANCH="${SWANLINK_BRANCH:-main}"
 RAW_URL="https://raw.githubusercontent.com/${REPO}/${BRANCH}"
@@ -242,6 +242,12 @@ udptcp_py() {
 # 500 without one, so the client side adds the marker to those and strips it
 # from the replies. After NAT detection strongSwan moves to port 4500 and adds
 # the marker itself.
+#
+# A zero-length frame is a heartbeat. Each side sends one after HEARTBEAT
+# seconds without sending, and a side that has seen heartbeats from its peer
+# drops the stream after DEAD seconds without receiving anything: filters can
+# keep a TCP flow "established" while silently dropping its data. Peers older
+# than 1.7.2 never send heartbeats, so no timeout applies to them.
 import hmac
 import os
 import select
@@ -255,6 +261,8 @@ import time
 
 
 NON_ESP = b"\0\0\0\0"
+HEARTBEAT = 10
+DEAD = 40
 
 
 def log(msg):
@@ -265,6 +273,14 @@ def tcp_setup(s):
     s.settimeout(None)
     s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
     s.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+    # Unacknowledged data for 30 s, or 3 lost keepalives, ends the stream
+    for opt, val in (("TCP_USER_TIMEOUT", 30000), ("TCP_KEEPIDLE", 20),
+                     ("TCP_KEEPINTVL", 10), ("TCP_KEEPCNT", 3)):
+        if hasattr(socket, opt):
+            try:
+                s.setsockopt(socket.IPPROTO_TCP, getattr(socket, opt), val)
+            except OSError:
+                pass
 
 
 def main_table_ip():
@@ -358,6 +374,8 @@ def run(udp, peer, learn_peer, connect_to=None, listener=None, tls=False,
     tcp = None
     buf = b""
     retry_at = 0.0
+    last_rx = last_tx = 0.0
+    beats = False  # the peer sends heartbeats, so silence means a dead stream
     while True:
         if tcp is None and connect_to and time.monotonic() >= retry_at:
             try:
@@ -366,10 +384,31 @@ def run(udp, peer, learn_peer, connect_to=None, listener=None, tls=False,
                 if token:
                     tcp.sendall(token.encode() + b"\n")
                 buf = b""
+                last_rx = last_tx = time.monotonic()
+                beats = False
                 log("stream connected")
             except (OSError, ssl.SSLError):
                 tcp = None
                 retry_at = time.monotonic() + 2
+
+        if tcp is not None:
+            now = time.monotonic()
+            if beats and now - last_rx > DEAD:
+                tcp.close()
+                tcp = None
+                log("stream lost (nothing received for %d s)" % (now - last_rx))
+                retry_at = now
+                continue
+            if now - last_tx >= HEARTBEAT:
+                try:
+                    tcp.sendall(b"\0\0")
+                    last_tx = now
+                except OSError:
+                    tcp.close()
+                    tcp = None
+                    log("stream lost")
+                    retry_at = now + 1
+                    continue
 
         watch = [udp]
         if tcp is not None:
@@ -388,6 +427,8 @@ def run(udp, peer, learn_peer, connect_to=None, listener=None, tls=False,
             if tcp is not None:
                 tcp.close()
             tcp, buf = new, b""
+            last_rx = last_tx = time.monotonic()
+            beats = False
             log("stream connected")
             continue
 
@@ -406,6 +447,7 @@ def run(udp, peer, learn_peer, connect_to=None, listener=None, tls=False,
             if data is not None and tcp is not None:
                 try:
                     tcp.sendall(struct.pack("!H", len(data)) + data)
+                    last_tx = time.monotonic()
                 except OSError:
                     tcp.close()
                     tcp = None
@@ -424,8 +466,12 @@ def run(udp, peer, learn_peer, connect_to=None, listener=None, tls=False,
                 log("stream lost")
                 retry_at = time.monotonic() + 1
                 continue
+            last_rx = time.monotonic()
             pkts, buf = frames(buf + chunk)
             for pkt in pkts:
+                if not pkt:
+                    beats = True
+                    continue
                 if learn_peer and peer is not None and peer[1] == 500:
                     if pkt[:4] != NON_ESP:
                         continue  # ESP or keepalive; not for port 500
@@ -461,14 +507,21 @@ def serve_stream(t, addr, src_addr, dst, ctx):
         u.connect(dst)
         log("stream from %s connected%s" % (name, " (tls)" if ctx else ""))
         buf = b""
+        last_rx = last_tx = time.monotonic()
+        beats = False
         while True:
-            ready = select.select([t, u], [], [], 300)[0]
-            if not ready:
+            ready = select.select([t, u], [], [], 1)[0]
+            now = time.monotonic()
+            if now - last_rx > (DEAD if beats else 300):
                 break
+            if now - last_tx >= HEARTBEAT:
+                t.sendall(b"\0\0")
+                last_tx = now
             if u in ready:
                 try:
                     data = u.recv(65535)
                     t.sendall(struct.pack("!H", len(data)) + data)
+                    last_tx = now
                 except ssl.SSLError:
                     break
                 except OSError:
@@ -479,8 +532,12 @@ def serve_stream(t, addr, src_addr, dst, ctx):
                     continue
                 if not chunk:
                     break
+                last_rx = now
                 pkts, buf = frames(buf + chunk)
                 for pkt in pkts:
+                    if not pkt:
+                        beats = True
+                        continue
                     try:
                         u.send(pkt)
                     except OSError:
@@ -2904,6 +2961,35 @@ cmd_update() {
   new_ver=$(grep -m1 -oP '^VERSION="\K[^"]+' "$TMP/swanlink" || echo "?")
   install -m 755 "$TMP/swanlink" "$self"
   ok "Updated $self: $VERSION -> $new_ver"
+  # The new script installs its own helper; older ones have no such command
+  if grep -q '^    helper-refresh)' "$self"; then
+    "$self" helper-refresh || warn "Could not refresh $SSH_HELPER."
+  fi
+}
+
+# Rewrites the UDP<->TCP helper if this version's differs, then restarts the
+# running services that use it. Their streams reconnect within seconds.
+cmd_helper_refresh() {
+  need_root helper-refresh
+  [ -f "$SSH_HELPER" ] || return 0
+  if udptcp_py | cmp -s - "$SSH_HELPER"; then
+    return 0
+  fi
+  udptcp_py > "$SSH_HELPER.new"
+  chmod 755 "$SSH_HELPER.new"
+  mv -f "$SSH_HELPER.new" "$SSH_HELPER"
+  ok "Updated $SSH_HELPER."
+  local unit
+  for unit in $(systemctl list-units --state=active --no-legend --plain \
+      'swanlink-sshudp.service' 'swanlink-serve.service' \
+      'swanlink-bridge-server.service' 'swanlink-reverse@*.service' \
+      2>/dev/null | awk '{print $1}'); do
+    if systemctl restart "$unit"; then
+      ok "Restarted $unit."
+    else
+      warn "Could not restart $unit."
+    fi
+  done
 }
 
 cmd_uninstall() {
@@ -3124,7 +3210,7 @@ Relay commands (run on a box that forwards to the VPN server; may also be a clie
 
 Both:
   status               Show server or client status (auto-detected)
-  update               Update swanlink to the latest version
+  update               Update swanlink (and its TCP helper) to the latest version
   uninstall [--vpn]    Remove swanlink (--vpn also removes the VPN server)
   menu                 Interactive menu (default when run with no command)
   version | help
@@ -3340,6 +3426,7 @@ main() {
     bridge-server)        cmd_bridge_server "$@" ;;
     status)               cmd_status ;;
     update|self-update)   cmd_update ;;
+    helper-refresh)       cmd_helper_refresh ;;
     uninstall)            cmd_uninstall "$@" ;;
     menu)                 cmd_menu ;;
     version|-v|--version) echo "swanlink $VERSION" ;;

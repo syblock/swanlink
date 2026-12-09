@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.7.2 — 2026-12-09
+
+- Fix: a TCP stream (`--reverse`, `serve`, `--via-ssh`) could stay "established" on both ends while a filter silently dropped its data, so `up` failed until the service was restarted by hand. Seen with `--reverse` after a client was down for a few hours. Both ends now send a heartbeat every 10 s, and a side whose peer sends heartbeats drops the stream after 40 s of silence; the server's reverse dialer then reconnects. Unacknowledged data also ends a stream after 30 s. Ends still on an older helper keep working, without the timeout.
+- `swanlink update` now refreshes `/etc/swanlink/udptcp.py` and restarts the services that use it. Updating from 1.7.1 or older runs the old `update`, so run `sudo swanlink helper-refresh` once afterwards. Update both the server and the clients.
 ## 1.7.1 — 2026-12-09
 
 - Fix: `bypass add` and `bypass apply` stopped with "RTNETLINK answers: File exists" when two entries resolve to the same address (two hostnames on one server). Each address now gets its rules once.
