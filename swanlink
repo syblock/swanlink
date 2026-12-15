@@ -13,7 +13,7 @@
 
 set -Eeuo pipefail
 
-VERSION="1.7.3"
+VERSION="1.8.0"
 REPO="${SWANLINK_REPO:-syblock/swanlink}"
 BRANCH="${SWANLINK_BRANCH:-main}"
 RAW_URL="https://raw.githubusercontent.com/${REPO}/${BRANCH}"
@@ -1501,6 +1501,11 @@ client_status() {
   if [ -n "$(bypass_entries)" ]; then
     printf '%sBypass:%s    %s\n' "$C_BOLD" "$C_RESET" "$(bypass_entries | paste -sd, - | sed 's/,/, /g') (direct; see 'swanlink bypass')"
   fi
+  if [ -n "$(geo_cc)" ]; then
+    local gcc
+    gcc=$(geo_cc)
+    printf '%sBypass:%s    all %s addresses (direct; see "swanlink bypass geo")\n' "$C_BOLD" "$C_RESET" "${gcc^^}"
+  fi
 }
 
 vpn_rule_ok() { ip rule show | grep -q 'lookup 220'; }
@@ -1548,7 +1553,7 @@ cmd_up() {
     client_fix_routing
     ok "Tunnel up."
   fi
-  if [ -n "$(bypass_entries)" ]; then
+  if bypass_active; then
     bypass_hook_install
     bypass_apply 1
   fi
@@ -1608,7 +1613,7 @@ cmd_remove() {
   reverse_fw off
   rm -f "$CLIENT_ENV"
   bypass_clear
-  rm -f "$BYPASS_FILE"
+  rm -f "$BYPASS_FILE" "$GEO_CONF" "$STATE_DIR"/geo-*.zone
 
   local c
   for c in "$CONN" "${LEGACY_CONNS[@]}"; do
@@ -2047,25 +2052,26 @@ bypass_resolve() {
 }
 
 bypass_clear() {
-  local to line
-  local -a args
+  local to
+  # one `ip -batch` and one iptables-restore instead of a process per rule:
+  # the geo list has well over a thousand networks
   while read -r to; do
     [ -n "$to" ] || continue
-    ip rule del pref "$BYPASS_PRIO" to "$to" table main 2>/dev/null || true
+    echo "rule del pref $BYPASS_PRIO to $to table main"
   done < <(ip -4 rule show pref "$BYPASS_PRIO" 2>/dev/null \
-             | awk '/lookup main/ { for (i = 1; i < NF; i++) if ($i == "to") print $(i + 1) }')
-  command -v iptables >/dev/null 2>&1 || return 0
-  while read -r line; do
-    [ -n "$line" ] || continue
-    read -ra args <<< "${line/#-A /-D }"
-    iptables -t nat "${args[@]}" 2>/dev/null || true
-  done < <(iptables -t nat -S POSTROUTING 2>/dev/null | grep -- "--comment $BYPASS_TAG" || true)
+             | awk '/lookup main/ { for (i = 1; i < NF; i++) if ($i == "to") print $(i + 1) }') \
+    | ip -force -batch - >/dev/null 2>&1 || true
+  command -v iptables-restore >/dev/null 2>&1 || return 0
+  { echo "*nat"
+    iptables -t nat -S POSTROUTING 2>/dev/null | grep -- "--comment $BYPASS_TAG" | sed 's/^-A /-D /' || true
+    echo "COMMIT"; } | iptables-restore --noflush >/dev/null 2>&1 || true
 }
 
-# Replaces every bypass rule with the ones the list asks for now.
+# Replaces every bypass rule with the ones the list (and the geo list) ask for now.
 bypass_apply() {
-  local quiet=${1:-0} e net nets n=0 missing=""
+  local quiet=${1:-0} e net nets n=0 missing="" zone
   local -A seen=()
+  local rules="" nat=""
   bypass_clear
   while read -r e; do
     [ -n "$e" ] || continue
@@ -2078,18 +2084,125 @@ bypass_apply() {
       # two entries can resolve to the same address (hosts on one server)
       [ -z "${seen[$net]:-}" ] || continue
       seen[$net]=1
-      ip rule add pref "$BYPASS_PRIO" to "$net" table main
-      if command -v iptables >/dev/null 2>&1; then
-        iptables -t nat -I POSTROUTING 1 -s "$BYPASS_SRC" -d "$net" \
-          -m comment --comment "$BYPASS_TAG" -j MASQUERADE
-      fi
+      rules+="rule add pref $BYPASS_PRIO to $net table main"$'\n'
+      nat+="-I POSTROUTING 1 -s $BYPASS_SRC -d $net -m comment --comment $BYPASS_TAG -j MASQUERADE"$'\n'
       n=$((n + 1))
     done <<< "$nets"
   done < <(bypass_entries)
+  zone=$(geo_zone_file)
+  if [ -n "$zone" ]; then
+    while read -r net; do
+      [ -z "${seen[$net]:-}" ] || continue
+      seen[$net]=1
+      rules+="rule add pref $BYPASS_PRIO to $net table main"$'\n'
+      nat+="-I POSTROUTING 1 -s $BYPASS_SRC -d $net -m comment --comment $BYPASS_TAG -j MASQUERADE"$'\n'
+      n=$((n + 1))
+    done < "$zone"
+  fi
+  if [ -n "$rules" ]; then
+    printf '%s' "$rules" | ip -force -batch - >/dev/null 2>&1 || true
+    if command -v iptables-restore >/dev/null 2>&1; then
+      { echo "*nat"; printf '%s' "$nat"; echo "COMMIT"; } | iptables-restore --noflush >/dev/null 2>&1 \
+        || warn "Could not add the container rules; containers may still use the tunnel for these destinations"
+    fi
+  fi
   ip route flush cache 2>/dev/null || true
   [ "$quiet" = 1 ] && return 0
   [ -z "$missing" ] || warn "Could not resolve:$missing (skipped; run 'swanlink bypass apply' later)"
   ok "Bypass rules in place for $n network(s)."
+}
+
+# --- Geo list: every IPv4 network of one country goes direct ---------------
+#
+# A country's address ranges (about 1,700 networks for Iran) are fetched once
+# and kept in /etc/swanlink/geo-<cc>.zone. `bypass geo on` adds them to the
+# same rules as the list above. A domain hosted in that country resolves to
+# one of those addresses, so it is bypassed without being listed.
+
+GEO_CONF="$STATE_DIR/bypass-geo"
+
+geo_cc() { [ -f "$GEO_CONF" ] && tr -d '[:space:]' < "$GEO_CONF" || true; }
+
+# Path of the zone file when geo bypass is on and the file exists
+geo_zone_file() {
+  local cc
+  cc=$(geo_cc)
+  [ -n "$cc" ] && [ -s "$STATE_DIR/geo-$cc.zone" ] && echo "$STATE_DIR/geo-$cc.zone" || true
+}
+
+bypass_active() { [ -n "$(bypass_entries)" ] || [ -n "$(geo_cc)" ]; }
+
+geo_fetch() {
+  local cc=$1 url tmp count
+  tmp=$(mktemp)
+  for url in "https://www.ipdeny.com/ipblocks/data/aggregated/$cc-aggregated.zone" \
+             "https://raw.githubusercontent.com/ipverse/rir-ip/master/country/$cc/ipv4-aggregated.txt"; do
+    curl -fsSL --max-time 40 "$url" 2>/dev/null | tr -d '\r' \
+      | grep -E '^[0-9]{1,3}(\.[0-9]{1,3}){3}/[0-9]{1,2}$' > "$tmp" || true
+    count=$(wc -l < "$tmp")
+    # a short list means an error page or the wrong country code
+    if [ "$count" -ge 20 ]; then
+      install -d -m 755 "$STATE_DIR"
+      install -m 644 "$tmp" "$STATE_DIR/geo-$cc.zone"
+      rm -f "$tmp"
+      ok "Fetched $count networks for ${cc^^}."
+      return 0
+    fi
+  done
+  rm -f "$tmp"
+  return 1
+}
+
+geo_status() {
+  local cc zone
+  cc=$(geo_cc)
+  if [ -z "$cc" ]; then
+    echo "Geo bypass: off. Enable: sudo swanlink bypass geo on [ir]"
+    return 0
+  fi
+  zone=$(geo_zone_file)
+  if [ -n "$zone" ]; then
+    printf 'Geo bypass: %son%s for %s, %s networks (updated %s)\n' "$C_GREEN" "$C_RESET" "${cc^^}" \
+      "$(wc -l < "$zone")" "$(date -r "$zone" +%F)"
+  else
+    printf 'Geo bypass: %son, but the %s list is missing%s (run: sudo swanlink bypass geo update)\n' \
+      "$C_YELLOW" "${cc^^}" "$C_RESET"
+  fi
+}
+
+cmd_bypass_geo() {
+  local sub=${1:-status} cc
+  [ $# -gt 0 ] && shift
+  case $sub in
+    status) geo_status ;;
+    on)
+      need_root bypass geo on
+      require_client
+      cc=${1:-ir}; cc=${cc,,}
+      [[ $cc =~ ^[a-z]{2}$ ]] || die "Not a two-letter country code: $cc"
+      if [ ! -s "$STATE_DIR/geo-$cc.zone" ]; then
+        info "Fetching the ${cc^^} address list..."
+        geo_fetch "$cc" || die "Could not download the ${cc^^} address list. Check the country code and the connection."
+      fi
+      install -d -m 755 "$STATE_DIR"
+      echo "$cc" > "$GEO_CONF"
+      bypass_hook_install
+      bypass_apply ;;
+    off)
+      need_root bypass geo off
+      require_client
+      rm -f "$GEO_CONF"
+      bypass_apply
+      info "Geo bypass is off. The cached list stays in $STATE_DIR." ;;
+    update)
+      need_root bypass geo update
+      require_client
+      cc=${1:-$(geo_cc)}; cc=${cc:-ir}; cc=${cc,,}
+      [[ $cc =~ ^[a-z]{2}$ ]] || die "Not a two-letter country code: $cc"
+      geo_fetch "$cc" || die "Could not download the ${cc^^} address list."
+      [ "$(geo_cc)" != "$cc" ] || bypass_apply ;;
+    *) die "Usage: swanlink bypass geo [status | on [CC] | off | update [CC]]" ;;
+  esac
 }
 
 # The up/down hook re-adds its container SNAT at the top of POSTROUTING each
@@ -2114,6 +2227,7 @@ bypass_hook_install() {
 
 bypass_list() {
   local e net nets active
+  geo_status
   if [ -z "$(bypass_entries)" ]; then
     echo "No bypass destinations. Add one: sudo swanlink bypass add <host|ip|cidr>"
     return 0
@@ -2142,6 +2256,7 @@ cmd_bypass() {
   case $sub in
     -h|--help|help) usage_bypass ;;
     list|ls) bypass_list ;;
+    geo) cmd_bypass_geo "$@" ;;
     add)
       need_root bypass add
       require_client
@@ -2183,7 +2298,7 @@ cmd_bypass() {
     apply)
       need_root bypass apply
       if [ "${1:-}" = --quiet ]; then bypass_apply 1; else bypass_apply 0; fi ;;
-    *) die "Usage: swanlink bypass [list | add <dest>... | remove <dest>... | apply]" ;;
+    *) die "Usage: swanlink bypass [list | add <dest>... | remove <dest>... | apply | geo ...]" ;;
   esac
 }
 
@@ -2193,6 +2308,7 @@ Usage: swanlink bypass [list]
        swanlink bypass add <host|ip|cidr>...
        swanlink bypass remove <host|ip|cidr>...
        swanlink bypass apply
+       swanlink bypass geo [status | on [CC] | off | update [CC]]
 
 Run on a client. Traffic to these destinations leaves directly from this
 machine's own IP instead of going through the tunnel. Covers the host and
@@ -2202,6 +2318,9 @@ its Docker containers. Everything else still goes through the VPN.
   add      Add destinations and apply the rules right away
   remove   Remove destinations and apply the rules right away
   apply    Rebuild the rules from the list (hostnames are resolved again)
+  geo on   Send every address of a country (default ir) outside the tunnel.
+           Domains hosted there follow automatically. 'geo off' stops it,
+           'geo update' refreshes the list (fetched once, then cached)
 
 Hostnames are resolved when the rules are applied: on add/remove, each time
 the tunnel comes up, and on 'apply'. IPv4 only. The list is kept in
@@ -3207,6 +3326,8 @@ Client commands (run on a machine connected with a swanlink command):
   bypass [list | add <dest>... | remove <dest>... | apply]
                        Send traffic to these hosts, IPs or CIDRs directly,
                        outside the tunnel
+  bypass geo [status | on [CC] | off | update [CC]]
+                       Send every address of a country (default ir) directly
 
 Bridge (run on any machine that reaches the VPN server and can SSH to a client):
   bridge <user@client> <vpn-server> [--port N | --tcp-port N] [-- SSH_OPTIONS]

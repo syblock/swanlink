@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.8.0 — 2026-12-15
+
+- New `swanlink bypass geo on [CC]`: sends every IPv4 network of a country (default Iran) outside the tunnel, so Iranian IPs and domains hosted in Iran go direct. `geo off`, `geo update` and `geo status` manage it; the list is fetched from ipdeny.com (fallback ipverse) and cached in `/etc/swanlink`.
+- Bypass rules are now added and removed in one batch (`ip -batch`, `iptables-restore`) instead of one process per rule.
+
 ## 1.7.3 — 2026-12-15
 
 - Public IP lookups (`status`, `up`, the client's post-install check, relay hints) try api.ipify.org, icanhazip.com and checkip.amazonaws.com in turn. Where ipify is blocked, `status` showed "Public IP: unknown" even with a working tunnel.

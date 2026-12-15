@@ -102,6 +102,7 @@ Options for `add` and `show`:
 | `swanlink test` | Test every way this client knows to reach the server. Shows how many IKEv2 requests got an answer and the round-trip time |
 | `swanlink via [auto\|direct\|tcp\|tls\|reverse\|ssh\|ADDR]` | Show or change how the tunnel reaches the server. `auto` tests every method and uses the best one. Keeps the certificate, so you don't need a new command from the server |
 | `swanlink bypass [list \| add DEST... \| remove DEST... \| apply]` | Send traffic to some hosts, IPs or CIDRs directly instead of through the tunnel. See [Reaching some destinations directly](#reaching-some-destinations-directly) |
+| `swanlink bypass geo [status \| on [CC] \| off \| update [CC]]` | Send every address of a country (default `ir`) directly. See [Reaching some destinations directly](#reaching-some-destinations-directly) |
 
 The client commands also work on machines set up by the older version of this script, where the connection is named `cgvpn`.
 
@@ -307,6 +308,17 @@ sudo swanlink bypass remove 185.105.239.0/24
 - Entries are IPv4 addresses, IPv4 CIDRs or hostnames. Hostnames are resolved when the rules are applied: on `add` and `remove`, each time the tunnel comes up, and on `swanlink bypass apply`. If a hostname's address changes, run `apply`.
 - The list is kept in `/etc/swanlink/bypass` and survives reconnects and reboots. `swanlink status` shows it.
 - It works on clients set up by any version: no new command from the server is needed. Run `sudo swanlink update` first if the client has an older swanlink.
+
+**Whole country (geo list).** `sudo swanlink bypass geo on` sends every IPv4 address registered in Iran (about 1,700 networks) outside the tunnel. A domain hosted in Iran resolves to one of those addresses, so Iranian sites need no entry in the list, and an IP is covered the same way. Pass another two-letter code to use a different country (`geo on de`); one country at a time.
+
+```bash
+sudo swanlink bypass geo on        # fetch the list once and apply it
+swanlink bypass geo                # status: on/off, networks, date
+sudo swanlink bypass geo update    # refresh the list (ipdeny.com, or ipverse on GitHub)
+sudo swanlink bypass geo off
+```
+
+The list is cached in `/etc/swanlink/geo-ir.zone` and is only downloaded by `geo on` (when missing) and `geo update`; reconnects and reboots reuse the cached file. The explicit list above still works alongside it, for example for an Iranian site hosted abroad. A `.ir` domain on a foreign CDN is not covered by the geo list; add it by name.
 
 How it works: for each destination, swanlink adds a routing rule (priority 210, before the tunnel's table 220) that sends it to the main routing table. The kernel then uses the host's real IP as the source, which the IPsec policy doesn't cover, so the packet leaves directly. For containers, a `MASQUERADE` rule (comment `swanlink-bypass`) placed above the tunnel's SNAT rule gives them the real IP too. The first `add` also adds one line to the up/down hook, so the rules are rebuilt each time the tunnel comes up.
 
