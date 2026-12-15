@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.8.2 — 2026-12-15
+
+- Fix: `swanlink up` (and the routing repair it runs) aborted with "RTNETLINK answers: File exists" when `bypass geo` was on. With well over a thousand rules, `ip rule show | grep -q` died of SIGPIPE under `pipefail`, so swanlink thought the rule was missing and tried to add it again.
+
 ## 1.8.1 — 2026-12-15
 
 - The interactive menu (`sudo swanlink`) covers the commands added since 1.5.0:

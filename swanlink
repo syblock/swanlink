@@ -13,7 +13,7 @@
 
 set -Eeuo pipefail
 
-VERSION="1.8.1"
+VERSION="1.8.2"
 REPO="${SWANLINK_REPO:-syblock/swanlink}"
 BRANCH="${SWANLINK_BRANCH:-main}"
 RAW_URL="https://raw.githubusercontent.com/${REPO}/${BRANCH}"
@@ -1508,7 +1508,17 @@ client_status() {
   fi
 }
 
-vpn_rule_ok() { ip rule show | grep -q 'lookup 220'; }
+# Whether any routing rule contains $1. Not `ip rule show | grep -q`: with the
+# geo bypass there are well over a thousand rules, grep -q exits at the first
+# match, `ip rule show` dies of SIGPIPE, and pipefail turns the match into a
+# failure.
+ip_rule_has() {
+  local rules
+  rules=$(ip rule show 2>/dev/null) || true
+  [[ $rules == *"$1"* ]]
+}
+
+vpn_rule_ok() { ip_rule_has 'lookup 220'; }
 
 # Repair routing on clients provisioned before 1.4.2, or whose rule was
 # deleted: networkd drop-in, rule 220 in the up/down hook, and the rule itself
@@ -1528,7 +1538,7 @@ client_fix_routing() {
     rm -f "$tmp"
   fi
   if tunnel_up "$CLIENT_CONN"; then
-    ip rule show | grep -q suppress_prefixlength \
+    ip_rule_has suppress_prefixlength \
       || ip rule add lookup main suppress_prefixlength 0 priority 200
     if ! vpn_rule_ok; then
       ip rule add lookup 220 priority 220
