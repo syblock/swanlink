@@ -13,7 +13,7 @@
 
 set -Eeuo pipefail
 
-VERSION="1.7.2"
+VERSION="1.7.3"
 REPO="${SWANLINK_REPO:-syblock/swanlink}"
 BRANCH="${SWANLINK_BRANCH:-main}"
 RAW_URL="https://raw.githubusercontent.com/${REPO}/${BRANCH}"
@@ -185,10 +185,21 @@ remove_exported_profiles() {
 
 is_revoked() { [ -f "$REVOKED_FILE" ] && grep -qxF "$1" "$REVOKED_FILE"; }
 
+# ext_ip [CURL_ARGS...]: public IPv4 as seen from the internet. Some networks
+# block api.ipify.org, so try a few services before giving up.
+ext_ip() {
+  local u ip
+  for u in https://api.ipify.org https://icanhazip.com https://checkip.amazonaws.com; do
+    ip=$(curl -4 -s --max-time 6 "$@" "$u" 2>/dev/null | tr -d '[:space:]') || true
+    if [[ $ip =~ ^[0-9]+(\.[0-9]+){3}$ ]]; then echo "$ip"; return 0; fi
+  done
+  return 1
+}
+
 server_id() {
   local id
   id=$(grep -m1 -oP '^\s*leftid=@?\K\S+' "$IKEV2_CONF" 2>/dev/null || true)
-  [ -z "$id" ] && id=$(curl -4 -s --max-time 10 https://api.ipify.org || true)
+  [ -z "$id" ] && id=$(ext_ip || true)
   [ -n "$id" ] || die "Could not determine server address; pass --server ADDR"
   echo "$id"
 }
@@ -1072,9 +1083,9 @@ systemctl enable strongswan-starter >/dev/null 2>&1 || true$SSH_INSTALL$AUTO_INS
 sleep 6$SSH_WAIT
 /usr/sbin/ipsec status $CONN
 echo "Routing rules:    \$(ip rule show | grep -q suppress_prefixlength && ip rule show | grep -q 'lookup 220' && echo ok || echo MISSING)"
-echo "Host IP now:      \$(curl -4 -s --max-time 8 https://api.ipify.org) (expected: $SRV_ID)"
+echo "Host IP now:      \$(for u in https://api.ipify.org https://icanhazip.com https://checkip.amazonaws.com; do curl -4 -s --max-time 8 \$u && break; done) (expected: $SRV_ID)"
 if command -v docker >/dev/null 2>&1; then
-  echo "Container IP now: \$(timeout 90 docker run --rm curlimages/curl -s --max-time 8 https://api.ipify.org 2>/dev/null || echo 'check failed') (expected: $SRV_ID)"
+  echo "Container IP now: \$(timeout 90 docker run --rm curlimages/curl -s --max-time 8 https://icanhazip.com 2>/dev/null || echo 'check failed') (expected: $SRV_ID)"
 fi
 echo
 echo "Manage this tunnel:  install swanlink (curl -fsSL $RAW_URL/install.sh | sudo bash)"
@@ -1424,7 +1435,7 @@ tunnel_up() { "$STRONGSWAN_IPSEC" status "$1" 2>/dev/null | grep -q 'INSTALLED';
 # charon keeps retrying in the background and drops the tunnel when it gives up.
 tunnel_down() { timeout 10 "$STRONGSWAN_IPSEC" down "$1" >/dev/null 2>&1 || true; }
 
-public_ip() { curl -4 -s --max-time 8 https://api.ipify.org 2>/dev/null || echo "unknown"; }
+public_ip() { ext_ip || echo "unknown"; }
 
 # State of the SSH bridge on a --via-ssh client
 ssh_bridge_state() {
@@ -2401,7 +2412,7 @@ cmd_relay() {
   ok "Relay is up: this host forwards IKEv2 to $ip."
   hint "Open UDP 500 and 4500 on this host's firewall."
   hint "On the VPN server, create clients that connect through this relay:"
-  hint "  sudo swanlink add <name> --via $(curl -4 -s --max-time 8 https://api.ipify.org 2>/dev/null || echo THIS_HOST_IP)"
+  hint "  sudo swanlink add <name> --via $(ext_ip || echo THIS_HOST_IP)"
 }
 
 # ---------------------------------------------------------------------------
@@ -2706,7 +2717,7 @@ outside_ip() {
     return 0
   fi
   warn "This host is behind NAT ($src); the server can only dial it if the router forwards the port."
-  curl -4 -s --max-time 8 ${src:+--interface "$src"} https://api.ipify.org 2>/dev/null || true
+  ext_ip ${src:+--interface "$src"} || true
 }
 
 # reverse_offer_ports [LIST]: LIST (or the default candidates plus every TCP

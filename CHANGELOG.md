@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.7.3 — 2026-12-15
+
+- Public IP lookups (`status`, `up`, the client's post-install check, relay hints) try api.ipify.org, icanhazip.com and checkip.amazonaws.com in turn. Where ipify is blocked, `status` showed "Public IP: unknown" even with a working tunnel.
+
 ## 1.7.2 — 2026-12-09
 
 - Fix: a TCP stream (`--reverse`, `serve`, `--via-ssh`) could stay "established" on both ends while a filter silently dropped its data, so `up` failed until the service was restarted by hand. Seen with `--reverse` after a client was down for a few hours. Both ends now send a heartbeat every 10 s, and a side whose peer sends heartbeats drops the stream after 40 s of silence; the server's reverse dialer then reconnects. Unacknowledged data also ends a stream after 30 s. Ends still on an older helper keep working, without the timeout.
