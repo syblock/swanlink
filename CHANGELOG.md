@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.8.1 — 2026-12-15
+
+- The interactive menu (`sudo swanlink`) covers the commands added since 1.5.0:
+  - Server: adding a client with the reverse, relay or SSH method; deleting a client certificate; the TCP/TLS listeners (start, status, remove); reverse dialers (list, paste a `reverse accept` line, remove).
+  - Client: `bypass` (add, remove, re-apply, and the country list: status, on, off, update); autostart on boot; `via` with no input shows the current method.
+  - Everywhere: uninstall swanlink (on a server it also offers to remove the VPN server).
+
 ## 1.8.0 — 2026-12-15
 
 - New `swanlink bypass geo on [CC]`: sends every IPv4 network of a country (default Iran) outside the tunnel, so Iranian IPs and domains hosted in Iran go direct. `geo off`, `geo update` and `geo status` manage it; the list is fetched from ipdeny.com (fallback ipverse) and cached in `/etc/swanlink`.

@@ -13,7 +13,7 @@
 
 set -Eeuo pipefail
 
-VERSION="1.8.0"
+VERSION="1.8.1"
 REPO="${SWANLINK_REPO:-syblock/swanlink}"
 BRANCH="${SWANLINK_BRANCH:-main}"
 RAW_URL="https://raw.githubusercontent.com/${REPO}/${BRANCH}"
@@ -3177,11 +3177,139 @@ ask_relay_target() {
 
 ask_via() {
   local v
-  read -rp "Connect via (auto, direct, tcp, tls, reverse, ssh, or a relay address): " v
+  read -rp "Connect via (auto, direct, tcp, tls, reverse, ssh, or a relay address; Enter = show current): " v
   printf '%s' "$v"
 }
 
+# Reads a line and prints it; used for free-form answers in the menu.
+ask() {
+  local a
+  read -rp "$1" a
+  printf '%s' "$a"
+}
+
 run() { ( "$@" ) || true; echo; read -rp "Press Enter to continue..." _; }
+
+# Prints a menu section to stderr: a title line, then "key) label" pairs.
+menu_show() {
+  local title=$1
+  shift
+  [ -z "$title" ] || printf '  %s%s%s\n' "$C_BOLD" "$title" "$C_RESET" >&2
+  while [ $# -ge 2 ]; do
+    printf '   %s) %s\n' "$1" "$2" >&2
+    shift 2
+  done
+}
+
+# Asks for a client name and how it connects, then runs 'add'.
+menu_add_client() {
+  local name how arg
+  local -a opts=()
+  name=$(ask_name)
+  [ -n "$name" ] || { warn "No name given."; return 1; }
+  cat >&2 << 'M'
+  How does this client reach the server?
+   Enter) Directly (plus tcp/tls/relays this server offers)
+   r)     Reverse: the server dials the client (its network blocks outgoing)
+   v)     Through a relay
+   s)     Through an SSH bridge
+M
+  read -rp "Choose [Enter]: " how
+  case $how in
+    r|R)
+      arg=$(ask "Client address the server can reach, HOST[:PORT] (e.g. 203.0.113.50:8080): ")
+      [ -n "$arg" ] || { warn "No address given."; return 1; }
+      opts=(--reverse "$arg") ;;
+    v|V)
+      arg=$(ask "Relay address: ")
+      [ -n "$arg" ] || { warn "No address given."; return 1; }
+      opts=(--via "$arg") ;;
+    s|S) opts=(--via-ssh) ;;
+  esac
+  cmd_add "$name" "${opts[@]}"
+}
+
+menu_serve() {
+  local choice
+  menu_show "TCP/TLS listeners (swanlink serve)" \
+    1 "Start or update (default ports $SERVE_TCP_PORT / $SERVE_TLS_PORT)" \
+    2 "Status" \
+    3 "Stop and remove" \
+    b "Back"
+  read -rp "Choose: " choice
+  case $choice in
+    1) cmd_serve ;;
+    2) cmd_serve status ;;
+    3) confirm "Stop the tcp/tls listeners? Clients using them lose the tunnel." && cmd_serve remove ;;
+  esac
+}
+
+menu_reverse_server() {
+  local choice line
+  local -a words
+  menu_show "Reverse dialers (the server dials clients)" \
+    1 "List" \
+    2 "Paste a 'reverse accept' line from a client" \
+    3 "Remove one" \
+    b "Back"
+  read -rp "Choose: " choice
+  case $choice in
+    1) cmd_reverse list ;;
+    2)
+      line=$(ask "Line printed by 'swanlink reverse offer': ")
+      line=${line#*reverse accept }
+      read -ra words <<< "$line"
+      cmd_reverse accept "${words[@]}" ;;
+    3) cmd_reverse remove "$(ask_name)" ;;
+  esac
+}
+
+menu_bypass() {
+  local choice cc
+  local -a dests
+  bypass_list || true
+  echo >&2
+  menu_show "Send traffic outside the tunnel (bypass)" \
+    1 "Add hosts, IPs or CIDRs" \
+    2 "Remove entries" \
+    3 "Re-resolve hostnames and rebuild the rules" \
+    4 "Country (geo): status" \
+    5 "Country (geo): turn on" \
+    6 "Country (geo): turn off" \
+    7 "Country (geo): download a fresh address list" \
+    b "Back"
+  read -rp "Choose: " choice
+  case $choice in
+    1|2)
+      read -rp "Entries, separated by spaces: " -a dests
+      [ ${#dests[@]} -gt 0 ] || { warn "Nothing entered."; return 1; }
+      if [ "$choice" = 1 ]; then cmd_bypass add "${dests[@]}"; else cmd_bypass remove "${dests[@]}"; fi ;;
+    3) cmd_bypass apply ;;
+    4) cmd_bypass geo status ;;
+    5|7)
+      cc=$(ask "Country code [ir]: ")
+      if [ "$choice" = 5 ]; then cmd_bypass geo on "${cc:-ir}"; else cmd_bypass geo update "${cc:-ir}"; fi ;;
+    6) cmd_bypass geo off ;;
+  esac
+}
+
+menu_autostart() {
+  if systemctl is-enabled --quiet strongswan-starter 2>/dev/null; then
+    info "The tunnel starts on boot."
+    confirm "Turn autostart off?" && cmd_disable
+  else
+    info "The tunnel does not start on boot."
+    confirm "Turn autostart on?" && cmd_enable
+  fi
+}
+
+menu_uninstall() {
+  if is_server && confirm "Also remove the VPN server, its CA and every client certificate?"; then
+    cmd_uninstall --vpn
+  else
+    confirm "Remove the swanlink command from this machine?" && cmd_uninstall -y
+  fi
+}
 
 cmd_menu() {
   if [ ! -t 0 ]; then usage; return 0; fi
@@ -3191,90 +3319,85 @@ cmd_menu() {
     clear 2>/dev/null || true
     banner
     if is_server; then
-      cat >&2 << 'M'
-  Server
-   1) Add client         (create + print connect command)
-   2) Show client command
-   3) List clients
-   4) Revoke client
-   5) Status
-   6) Serve IKEv2 over TCP/TLS too
-M
+      menu_show "Server" \
+        1 "Add client         (create + print connect command)" \
+        2 "Show client command" \
+        3 "List clients" \
+        4 "Revoke client" \
+        5 "Delete client certificate" \
+        6 "Status" \
+        7 "TCP/TLS listeners  (for client networks that drop UDP)" \
+        8 "Reverse dialers    (list / accept an offer / remove)"
     elif client_conn >/dev/null; then
-      cat >&2 << 'M'
-  Client
-   1) Tunnel up
-   2) Tunnel down
-   3) Status
-   4) Remove tunnel
-   6) Change how it connects (auto / direct / tcp / tls / reverse / ssh / relay)
-   7) Test every way to reach the server
-   8) Let the server find a port to dial in (reverse offer)
-M
+      menu_show "Client" \
+        1 "Tunnel up" \
+        2 "Tunnel down" \
+        3 "Status" \
+        4 "Change how it connects (auto / direct / tcp / tls / reverse / ssh / relay)" \
+        5 "Test every way to reach the server" \
+        6 "Bypass: send hosts or a country outside the tunnel" \
+        7 "Let the server find a port to dial in (reverse offer)" \
+        8 "Autostart on boot (on / off)"
       if is_relay; then
-        cat >&2 << 'M'
-   5) Remove relay
-M
+        menu_show "" 9 "Remove relay"
       else
-        cat >&2 << 'M'
-   5) Also set up this machine as a relay
-M
+        menu_show "" 9 "Also set up this machine as a relay"
       fi
+      menu_show "" r "Remove tunnel"
     elif is_relay; then
-      cat >&2 << 'M'
-  Relay
-   1) Status
-   2) Remove relay
-M
+      menu_show "Relay" \
+        1 "Status" \
+        2 "Remove relay"
     else
-      cat >&2 << 'M'
-   1) Set up this machine as a VPN server
-   2) Set up this machine as a relay
-M
+      menu_show "Set up" \
+        1 "This machine as a VPN server" \
+        2 "This machine as a relay"
     fi
-    cat >&2 << 'M'
-   u) Update swanlink
-   q) Quit
-M
+    echo >&2
+    menu_show "" \
+      u "Update swanlink" \
+      x "Uninstall swanlink" \
+      q "Quit"
     echo >&2
     read -rp "Choose: " choice || return 0
+    case $choice in
+      u|U) run cmd_update; continue ;;
+      x|X) run menu_uninstall; [ -x "$(self_path)" ] || return 0; continue ;;
+      q|Q|'') return 0 ;;
+    esac
     if is_server; then
       case $choice in
-        1) run cmd_add "$(ask_name)" ;;
+        1) run menu_add_client ;;
         2) run cmd_show "$(ask_name)" ;;
         3) run cmd_list ;;
         4) run cmd_revoke "$(ask_name)" ;;
-        5) run cmd_status ;;
-        6) run cmd_serve ;;
-        u) run cmd_update ;;
-        q|Q|'') return 0 ;;
+        5) run cmd_delete "$(ask_name)" ;;
+        6) run cmd_status ;;
+        7) run menu_serve ;;
+        8) run menu_reverse_server ;;
       esac
     elif client_conn >/dev/null; then
       case $choice in
         1) run cmd_up ;;
         2) run cmd_down ;;
         3) run cmd_status ;;
-        4) run cmd_remove ;;
-        5) if is_relay; then run cmd_relay remove; else run cmd_relay "$(ask_relay_target)"; fi ;;
-        6) run cmd_via "$(ask_via)" ;;
-        7) run cmd_test ;;
-        8) run cmd_reverse offer ;;
-        u) run cmd_update ;;
-        q|Q|'') return 0 ;;
+        4) run cmd_via "$(ask_via)" ;;
+        5) run cmd_test ;;
+        6) run menu_bypass ;;
+        7) run cmd_reverse offer ;;
+        8) run menu_autostart ;;
+        9) if is_relay; then run cmd_relay remove; else run cmd_relay "$(ask_relay_target)"; fi ;;
+        r|R) run cmd_remove ;;
       esac
     elif is_relay; then
       case $choice in
         1) run cmd_status ;;
         2) run cmd_relay remove ;;
-        u) run cmd_update ;;
-        q|Q|'') return 0 ;;
       esac
     else
       case $choice in
         1) run cmd_setup ;;
         2) run cmd_relay "$(ask_relay_target)" ;;
-        u) run cmd_update ;;
-        q|Q|'') return 0 ;;
       esac
     fi
   done
